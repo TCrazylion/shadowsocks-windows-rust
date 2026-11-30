@@ -7785,7 +7785,7 @@ dependencies = [
 
 [[package]]
 name = "ss-app"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "futures",
@@ -7805,7 +7805,7 @@ dependencies = [
 
 [[package]]
 name = "ss-core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "aws-lc-sys",

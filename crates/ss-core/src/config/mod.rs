@@ -205,7 +205,7 @@ pub struct GuiConfig {
 impl Default for GuiConfig {
     fn default() -> Self {
         Self {
-            version: crate::APP_VERSION.to_string(),
+            version: crate::CONFIG_VERSION.to_string(),
             configs: Vec::new(),
             onlineConfigSource: Vec::new(),
             strategy: String::new(),
@@ -287,7 +287,7 @@ impl GuiConfig {
 
     /// 对应 `Configuration.Process()`：加载后的规范化。
     pub fn process(&mut self) {
-        self.version = crate::APP_VERSION.to_string();
+        self.version = crate::CONFIG_VERSION.to_string();
         if self.configs.is_empty() {
             self.configs.push(Server::default());
         }
@@ -568,6 +568,38 @@ mod tests {
         let mut cfg: GuiConfig = serde_json::from_str(r#"{"pacPort": 1080}"#).unwrap();
         cfg.process();
         assert_eq!(cfg.pacPort, 8090);
+    }
+
+    /// 落盘的 `version` 必须是四段 0–65535 的整数：C# 版启动时用
+    /// `new Version(config.version)` 解析它，两个客户端共用目录时不能让它崩。
+    #[test]
+    fn saved_version_is_a_four_part_number() {
+        let dir = tempfile::tempdir().unwrap();
+        GuiConfig::default().save(dir.path()).unwrap();
+        let reloaded = GuiConfig::load(dir.path());
+        let parts: Vec<&str> = reloaded.version.split('.').collect();
+        assert_eq!(parts.len(), 4, "version = {}", reloaded.version);
+        for part in parts {
+            let parsed = part.parse::<u16>();
+            assert!(parsed.is_ok(), "{part:?} in {} is not 0-65535", reloaded.version);
+        }
+        assert_eq!(reloaded.version, format!("{}.0", env!("CARGO_PKG_VERSION")));
+        // 显示用的版本仍带程序名前缀
+        assert_eq!(crate::APP_VERSION, format!("ss-rust/{}", env!("CARGO_PKG_VERSION")));
+    }
+
+    /// M1 落盘的 `ss-rust/0.1.0` 在加载时被改写成四段数字。
+    #[test]
+    fn legacy_prefixed_version_is_rewritten_on_load() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = GuiConfig {
+            version: "ss-rust/0.1.0".to_string(),
+            ..Default::default()
+        };
+        cfg.save(dir.path()).unwrap();
+        let reloaded = GuiConfig::load(dir.path());
+        assert_eq!(reloaded.version, crate::CONFIG_VERSION);
+        assert!(!reloaded.version.contains('/'));
     }
 
     /// 无法解析的配置先留底，避免之后的保存把用户原有服务器列表覆盖掉。

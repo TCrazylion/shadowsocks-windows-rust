@@ -20,7 +20,20 @@ pub mod startup;
 pub mod sysproxy;
 
 pub const APP_NAME: &str = "Shadowsocks Rust";
+/// 显示用版本（托盘提示、日志）。
 pub const APP_VERSION: &str = concat!("ss-rust/", env!("CARGO_PKG_VERSION"));
+/// 写入 `gui-config.json` 的 `version`：四段纯数字（如 `0.2.0.0`）。
+///
+/// C# 版的 `Configuration.Process` 用 `new Version(config.version)` 解析它，
+/// `ss-rust/0.2.0` 这种形式会让两个客户端共用目录时 C# 版启动即崩。
+pub const CONFIG_VERSION: &str = concat!(
+    env!("CARGO_PKG_VERSION_MAJOR"),
+    ".",
+    env!("CARGO_PKG_VERSION_MINOR"),
+    ".",
+    env!("CARGO_PKG_VERSION_PATCH"),
+    ".0"
+);
 
 /// 程序所在目录（便携式，gui-config.json / pac.txt 均存于此，与 C# 版一致）。
 pub fn working_dir() -> std::path::PathBuf {
