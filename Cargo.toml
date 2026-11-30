@@ -1,0 +1,55 @@
+[workspace]
+resolver = "2"
+members = ["crates/ss-core", "crates/ss-app"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0"
+repository = "https://github.com/shadowsocks/shadowsocks-windows"
+
+[workspace.dependencies]
+# Shadowsocks engine (reused as library, not rewritten)
+#   local-http   ：SOCKS 端口上同端口识别明文 HTTP 请求与 CONNECT（替代 C# 版捆绑的 Privoxy）
+#   local-socks4 ：同一端口识别 SOCKS4
+#   local-http-rustls：出站代理链路走 https 时所需的 TLS；M2 的"转发代理"会用到
+# aead-cipher-extra：xchacha20-ietf-poly1305（C# 版经由 libsodium 支持的同款算法）
+shadowsocks = { version = "1.25", features = ["aead-cipher-extra"] }
+shadowsocks-service = { version = "1.25", features = [
+    "local",
+    "local-http",
+    "local-http-rustls",
+    "local-socks4",
+] }
+
+# Async runtime & channels
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time", "process", "io-util", "sync", "fs"] }
+futures = "0.3"
+
+# Serialization (gui-config.json compatible with the C# client)
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+# SIP002 URL handling
+base64 = "0.22"
+url = "2"
+
+# Logging
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "registry"] }
+log = "0.4"
+
+# Windows integration
+winreg = "0.56"
+
+# Error handling
+thiserror = "2"
+anyhow = "1"
+
+# Misc
+md-5 = "0.10"
+
+[profile.release]
+lto = true
+codegen-units = 1
+strip = "symbols"

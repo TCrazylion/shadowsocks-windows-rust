@@ -1,0 +1,734 @@
+//! 系统托盘（对应 C# `View/MenuViewController.cs` 的托盘与菜单部分）。
+//!
+//! 运行在独立线程：tray-icon 的隐藏窗口需要一个 Win32 消息泵，菜单事件也在泵内处理。
+//! `TrayIcon::set_*` 内部是 `SendMessageW`，只能在托盘线程调用。
+//!
+//! 跨线程通知（配置变化、菜单/托盘事件、退出）一律投递到本线程的一个 message-only
+//! "信号窗口"，而不是 `PostThreadMessage`：线程消息会被弹出菜单的模态循环取走并丢弃，
+//! 菜单打开期间到达的信号就会丢失；投递到窗口的消息照常分发到窗口过程。
+//!
+//! 流量箭头动画（ss32In / ss32Out 叠加）在 M2 接入；引擎的字节计数可从
+//! `local::Server::server_balancer().context().flow_stat()` 取得。
+
+use std::cell::RefCell;
+use std::rc::Rc;
+use std::sync::atomic::{AtomicIsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
+
+use ss_core::config::GuiConfig;
+use ss_core::controller::{AppHandle, Command};
+use tray_icon::menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem, Submenu};
+use tray_icon::{MouseButton, TrayIcon, TrayIconBuilder, TrayIconEvent};
+
+use crate::bridge::UiCommand;
+
+use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows_sys::Win32::System::Threading::GetCurrentThreadId;
+use windows_sys::Win32::UI::WindowsAndMessaging::{
+    CreateWindowExW, DefWindowProcW, DestroyWindow, FindWindowW, GetWindowThreadProcessId,
+    HWND_MESSAGE, KillTimer, PostMessageW, PostQuitMessage, RegisterClassW, SetTimer, WM_TIMER,
+    WNDCLASSW,
+};
+
+// 图标资源（与 C# 版相同的素材）
+const FILL_PNG: &[u8] = include_bytes!("../../../assets/ss32Fill.png");
+const OUTLINE_PNG: &[u8] = include_bytes!("../../../assets/ss32Outline.png");
+
+// C# MenuViewController 的 colorMask*（RGBA）
+const MASK_BLUE: [u8; 4] = [25, 125, 191, 255];
+const MASK_DARK_SILVER: [u8; 4] = [192, 192, 192, 128];
+// Color.FromArgb(192, 192, 192) 是 RGB=192、不透明
+const MASK_LIGHT_SILVER: [u8; 4] = [192, 192, 192, 255];
+const MASK_ECLIPSE: [u8; 4] = [64, 64, 64, 192];
+const MASK_WHITE: [u8; 4] = [255, 255, 255, 255];
+
+/// 服务器子菜单直接列出的上限，超出部分折叠（对应 C# 的 maxCount）
+const MAX_SERVER_ITEMS: usize = 20;
+
+// ---------------------------------------------------------------------------
+// 菜单项 id
+// ---------------------------------------------------------------------------
+
+const ID_PROXY_DISABLE: &str = "proxy_disable";
+const ID_PROXY_PAC: &str = "proxy_pac";
+const ID_PROXY_GLOBAL: &str = "proxy_global";
+const ID_EDIT_SERVERS: &str = "edit_servers";
+const ID_IMPORT_CLIPBOARD: &str = "import_clipboard";
+const ID_MORE_SERVERS: &str = "more_servers";
+const ID_COPY_PAC_URL: &str = "copy_pac_url";
+const ID_SECURE_PAC: &str = "secure_pac";
+const ID_EDIT_PAC_FILE: &str = "edit_pac_file";
+const ID_EDIT_USER_RULE: &str = "edit_user_rule";
+const ID_SHARE_LAN: &str = "share_lan";
+const ID_AUTO_START: &str = "auto_start";
+const ID_SHOW_LOGS: &str = "show_logs";
+const ID_VERBOSE_LOG: &str = "verbose_log";
+const ID_PLUGIN_OUTPUT: &str = "plugin_output";
+const ID_QUIT: &str = "quit";
+/// 服务器条目 id 前缀："srv-<index>"
+const ID_SERVER_PREFIX: &str = "srv-";
+
+// ---------------------------------------------------------------------------
+// 跨线程通知
+// ---------------------------------------------------------------------------
+
+/// 投递到信号窗口的消息：刷新 / 处理事件信号 / 退出
+const WM_APP_REFRESH: u32 = 0x8000;
+const WM_APP_SIGNAL: u32 = 0x8001;
+const WM_APP_QUIT: u32 = 0x8002;
+/// 兜底定时器：即便某个信号消息丢失，事件最多延迟这么久也会被处理
+const SIGNAL_TIMER_ID: usize = 1;
+const SIGNAL_TIMER_MS: u32 = 250;
+
+const SIGNAL_WINDOW_CLASS: &str = "ss-rust-tray-signal\0";
+/// 弹出菜单的窗口类名
+const POPUP_MENU_CLASS: &str = "#32768\0";
+
+/// 信号窗口句柄；为 0 表示托盘线程尚未就绪或已结束。
+static SIGNAL_HWND: AtomicIsize = AtomicIsize::new(0);
+
+/// 由任意线程调用：通知托盘线程配置已变化。
+pub fn poke() {
+    post(WM_APP_REFRESH);
+}
+
+/// GPUI 主循环退出后调用：让托盘线程拆掉图标并结束消息泵。
+pub fn quit(thread: JoinHandle<()>) {
+    post(WM_APP_QUIT);
+    if thread.join().is_err() {
+        tracing::warn!("tray thread panicked");
+    }
+}
+
+fn post(message: u32) {
+    let hwnd = SIGNAL_HWND.load(Ordering::Acquire);
+    if hwnd != 0 {
+        // SAFETY: 句柄有效期间向本进程的窗口投递消息；窗口已销毁时调用只会失败，不会有副作用。
+        unsafe { PostMessageW(hwnd as HWND, message, 0, 0) };
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 事件信号
+// ---------------------------------------------------------------------------
+
+/// tray-icon / muda 的事件回调要求 `Send + Sync`，而托盘状态里是 `Rc`，回调里碰不到它。
+/// 回调只把信号放进这个队列并唤醒托盘线程，由托盘线程取出后处理。
+enum TraySignal {
+    Menu(String),
+    Click,
+    LeftDoubleClick,
+    MiddleClick,
+}
+
+static SIGNALS: Mutex<Vec<TraySignal>> = Mutex::new(Vec::new());
+
+fn push_signal(signal: TraySignal) {
+    if let Ok(mut queue) = SIGNALS.lock() {
+        queue.push(signal);
+    }
+    post(WM_APP_SIGNAL);
+}
+
+fn take_signals() -> Vec<TraySignal> {
+    // 即便某个回调 panic 过，队列里的数据仍然可用
+    let mut queue = SIGNALS.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    std::mem::take(&mut *queue)
+}
+
+// ---------------------------------------------------------------------------
+// 图标生成（对应 C# UpdateIconSet / SelectColorMask / ChangeBitmapColor）
+// ---------------------------------------------------------------------------
+
+fn load_png(bytes: &[u8]) -> image::RgbaImage {
+    image::load_from_memory(bytes)
+        .expect("embedded icon png is valid")
+        .to_rgba8()
+}
+
+/// 染色（对应 `ChangeBitmapColor`）：素材是近白色，逐通道乘以 mask 等价于替换颜色；
+/// 保留抗锯齿 alpha，并与 mask alpha 相乘。
+fn tint(mut img: image::RgbaImage, mask: [u8; 4]) -> image::RgbaImage {
+    for pixel in img.pixels_mut() {
+        if pixel[3] > 0 {
+            let alpha = pixel[3] as u16 * mask[3] as u16 / 255;
+            *pixel = image::Rgba([mask[0], mask[1], mask[2], alpha as u8]);
+        }
+    }
+    img
+}
+
+/// alpha 合成叠加（对应 `AddBitmapOverlay`）：outline 画在 fill 上方，
+/// 直通 alpha 的 source-over。
+fn overlay(bottom: &image::RgbaImage, top: &image::RgbaImage) -> image::RgbaImage {
+    let (width, height) = bottom.dimensions();
+    let mut out = bottom.clone();
+    for y in 0..height {
+        for x in 0..width {
+            let b = bottom.get_pixel(x, y);
+            let t = top.get_pixel(x, y);
+            let (sa, da) = (t[3] as u32, b[3] as u32);
+            if sa == 0 {
+                continue;
+            }
+            let out_alpha = sa + da * (255 - sa) / 255;
+            let blend = |bottom: u8, top: u8| -> u8 {
+                ((top as u32 * sa + bottom as u32 * da * (255 - sa) / 255) / out_alpha) as u8
+            };
+            *out.get_pixel_mut(x, y) = image::Rgba([
+                blend(b[0], t[0]),
+                blend(b[1], t[1]),
+                blend(b[2], t[2]),
+                out_alpha as u8,
+            ]);
+        }
+    }
+    out
+}
+
+fn build_icon(mask: [u8; 4]) -> tray_icon::Icon {
+    let fill = tint(load_png(FILL_PNG), mask);
+    let outline = load_png(OUTLINE_PNG);
+    let combined = overlay(&fill, &outline);
+    let (width, height) = combined.dimensions();
+    tray_icon::Icon::from_rgba(combined.into_raw(), width, height).expect("rgba icon")
+}
+
+/// 对应 C# `Utils.GetWindows10SystemThemeSetting`：托盘在任务栏上，跟随**系统**主题；
+/// 读不到时按深色处理。
+fn is_light_theme() -> bool {
+    use winreg::enums::HKEY_CURRENT_USER;
+    use winreg::RegKey;
+    RegKey::predef(HKEY_CURRENT_USER)
+        .open_subkey(r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize")
+        .and_then(|key| key.get_value::<u32, _>("SystemUsesLightTheme"))
+        .map(|value| value == 1)
+        .unwrap_or(false)
+}
+
+// ---------------------------------------------------------------------------
+// 菜单与状态
+// ---------------------------------------------------------------------------
+
+struct TrayMenuHandles {
+    proxy_disable: CheckMenuItem,
+    proxy_pac: CheckMenuItem,
+    proxy_global: CheckMenuItem,
+    servers: Submenu,
+    secure_pac: CheckMenuItem,
+    share_lan: CheckMenuItem,
+    auto_start: CheckMenuItem,
+    verbose_log: CheckMenuItem,
+    plugin_output: CheckMenuItem,
+}
+
+struct Icons {
+    global: tray_icon::Icon,
+    pac: tray_icon::Icon,
+    disabled: tray_icon::Icon,
+}
+
+impl Icons {
+    /// 对应 `SelectColorMask`：
+    /// 启用+全局=蓝；启用+PAC=浅色主题用深灰、否则白；未启用=浅色主题半透明灰、否则浅灰。
+    fn build() -> Self {
+        let light = is_light_theme();
+        Self {
+            global: build_icon(MASK_BLUE),
+            pac: build_icon(if light { MASK_ECLIPSE } else { MASK_WHITE }),
+            disabled: build_icon(if light {
+                MASK_DARK_SILVER
+            } else {
+                MASK_LIGHT_SILVER
+            }),
+        }
+    }
+}
+
+struct TrayState {
+    app: AppHandle,
+    tray: TrayIcon,
+    menu: TrayMenuHandles,
+    /// 服务器子菜单里不随配置变化的条目（重建子菜单时一并装回）
+    edit_servers: MenuItem,
+    import_clipboard: MenuItem,
+    icons: Icons,
+}
+
+/// 仅在托盘线程内访问，无需跨线程共享。
+type SharedTray = Rc<Mutex<Option<TrayState>>>;
+
+fn icon_for(cfg: &GuiConfig, icons: &Icons) -> tray_icon::Icon {
+    if !cfg.enabled {
+        icons.disabled.clone()
+    } else if cfg.global {
+        icons.global.clone()
+    } else {
+        icons.pac.clone()
+    }
+}
+
+/// 对应 `UpdateTrayIconAndNotifyText`：版本 / 代理状态 / 当前服务器。
+fn tooltip_text(cfg: &GuiConfig) -> String {
+    let status = if !cfg.enabled {
+        // 这条反馈很重要：用户需要知道 Shadowsocks 正在运行
+        format!("运行中: 端口 {}", cfg.localPort)
+    } else if cfg.global {
+        "系统代理已开启: 全局".to_string()
+    } else {
+        "系统代理已开启: PAC".to_string()
+    };
+    let server = cfg
+        .current_server()
+        .map(|server| server.display_name())
+        .unwrap_or_default();
+    format!("Shadowsocks {}\n{status}\n{server}", ss_core::APP_VERSION)
+}
+
+/// 截断到 Windows 托盘 tooltip 上限（szTip 为 128 个 UTF-16 单元，含结尾 NUL）。
+fn truncate_tooltip(text: String) -> String {
+    const LIMIT: usize = 124;
+    let mut units: Vec<u16> = text.encode_utf16().take(LIMIT).collect();
+    if units.len() == LIMIT {
+        units.extend_from_slice(&[b'.' as u16, b'.' as u16, b'.' as u16]);
+    }
+    String::from_utf16_lossy(&units)
+}
+
+/// 启动托盘线程。返回的句柄交给 [`quit`]，在 GPUI 主循环退出后收尾。
+pub fn spawn(app: AppHandle) -> JoinHandle<()> {
+    std::thread::Builder::new()
+        .name("ss-tray".into())
+        .spawn(move || run_tray(app))
+        .expect("spawn tray thread")
+}
+
+fn run_tray(app: AppHandle) {
+    let icons = Icons::build();
+    let cfg = app.snapshot();
+    let exe = std::env::current_exe().unwrap_or_default();
+
+    // ---- 系统代理 ----
+    let proxy_disable = CheckMenuItem::with_id(ID_PROXY_DISABLE, "禁用", true, !cfg.enabled, None);
+    let proxy_pac =
+        CheckMenuItem::with_id(ID_PROXY_PAC, "PAC 模式", true, cfg.enabled && !cfg.global, None);
+    let proxy_global =
+        CheckMenuItem::with_id(ID_PROXY_GLOBAL, "全局模式", true, cfg.enabled && cfg.global, None);
+    let proxy_menu = Submenu::with_id("proxy", "系统代理", true);
+    let _ = proxy_menu.append_items(&[&proxy_disable, &proxy_pac, &proxy_global]);
+
+    // ---- 服务器（一层：服务器条目 / 编辑服务器 / 从剪贴板导入）----
+    let servers = Submenu::with_id("servers", "服务器", true);
+    let servers_top = servers.clone();
+    let edit_servers = MenuItem::with_id(ID_EDIT_SERVERS, "编辑服务器...", true, None);
+    let import_clipboard =
+        MenuItem::with_id(ID_IMPORT_CLIPBOARD, "从剪贴板导入链接...", true, None);
+
+    // ---- PAC ----
+    let copy_pac_url = MenuItem::with_id(ID_COPY_PAC_URL, "复制本地 PAC URL", true, None);
+    let secure_pac = CheckMenuItem::with_id(
+        ID_SECURE_PAC,
+        "安全本地 PAC",
+        true,
+        cfg.secureLocalPac,
+        None,
+    );
+    let edit_pac_file = MenuItem::with_id(ID_EDIT_PAC_FILE, "编辑本地 PAC 文件...", true, None);
+    let edit_user_rule =
+        MenuItem::with_id(ID_EDIT_USER_RULE, "编辑用户规则文件...", true, None);
+    let pac_menu = Submenu::with_id("pac", "PAC", true);
+    let _ = pac_menu.append(&copy_pac_url);
+    let _ = pac_menu.append(&PredefinedMenuItem::separator());
+    let _ = pac_menu.append(&secure_pac);
+    let _ = pac_menu.append(&PredefinedMenuItem::separator());
+    let _ = pac_menu.append(&edit_pac_file);
+    let _ = pac_menu.append(&edit_user_rule);
+
+    // ---- 其余开关 ----
+    let share_lan = CheckMenuItem::with_id(
+        ID_SHARE_LAN,
+        "允许其他设备连入",
+        true,
+        cfg.shareOverLan,
+        None,
+    );
+    let auto_start = CheckMenuItem::with_id(
+        ID_AUTO_START,
+        "开机自启",
+        true,
+        ss_core::startup::is_auto_start(&exe),
+        None,
+    );
+    let show_logs = MenuItem::with_id(ID_SHOW_LOGS, "显示日志...", true, None);
+    let verbose_log =
+        CheckMenuItem::with_id(ID_VERBOSE_LOG, "详细日志", true, cfg.isVerboseLogging, None);
+    let plugin_output = CheckMenuItem::with_id(
+        ID_PLUGIN_OUTPUT,
+        "显示插件输出",
+        true,
+        cfg.showPluginOutput,
+        None,
+    );
+    let quit_item = MenuItem::with_id(ID_QUIT, "退出", true, None);
+
+    let menu = Menu::new();
+    let _ = menu.append(&proxy_menu);
+    let _ = menu.append(&servers_top);
+    let _ = menu.append(&pac_menu);
+    let _ = menu.append(&share_lan);
+    let _ = menu.append(&auto_start);
+    let _ = menu.append(&PredefinedMenuItem::separator());
+    let _ = menu.append(&show_logs);
+    let _ = menu.append(&verbose_log);
+    let _ = menu.append(&plugin_output);
+    let _ = menu.append(&PredefinedMenuItem::separator());
+    let _ = menu.append(&quit_item);
+
+    // ---- 托盘 ----
+    let tray = TrayIconBuilder::new()
+        .with_menu(Box::new(menu))
+        .with_menu_on_left_click(false)
+        .with_tooltip(truncate_tooltip(tooltip_text(&cfg)))
+        .with_icon(icon_for(&cfg, &icons))
+        .build()
+        .expect("build tray icon");
+
+    let state = Rc::new(Mutex::new(Some(TrayState {
+        app: app.clone(),
+        tray,
+        menu: TrayMenuHandles {
+            proxy_disable,
+            proxy_pac,
+            proxy_global,
+            servers,
+            secure_pac,
+            share_lan,
+            auto_start,
+            verbose_log,
+            plugin_output,
+        },
+        edit_servers,
+        import_clipboard,
+        icons,
+    })));
+    {
+        let guard = state.lock().expect("tray lock");
+        if let Some(tray) = guard.as_ref() {
+            rebuild_servers_menu(tray, &cfg);
+        }
+    }
+
+    // ---- 事件回调：只入队信号，处理在托盘线程的信号窗口里做 ----
+    tray_icon::menu::MenuEvent::set_event_handler(Some(Arc::new(
+        |event: tray_icon::menu::MenuEvent| {
+            push_signal(TraySignal::Menu(event.id().0.as_str().to_string()));
+        },
+    )));
+    TrayIconEvent::set_event_handler(Some(|event| match event {
+        TrayIconEvent::DoubleClick {
+            button: MouseButton::Left,
+            ..
+        } => push_signal(TraySignal::LeftDoubleClick),
+        TrayIconEvent::Click {
+            button: MouseButton::Middle,
+            ..
+        } => push_signal(TraySignal::MiddleClick),
+        // 对应 notifyIcon1_Click：单击刷新 tooltip
+        TrayIconEvent::Click { .. } => push_signal(TraySignal::Click),
+        _ => {}
+    }));
+
+    pump(state);
+    tracing::info!("tray thread stopped");
+}
+
+/// 重建服务器子菜单（最多 20 项 + 越界时补当前选中项，对应 C# UpdateServersMenu）。
+fn rebuild_servers_menu(tray: &TrayState, cfg: &GuiConfig) {
+    let menu = &tray.menu.servers;
+    while menu.remove_at(0).is_some() {}
+
+    let current = cfg.index.max(0) as usize;
+    let mut shown = 0usize;
+    for (index, server) in cfg.configs.iter().enumerate() {
+        if shown >= MAX_SERVER_ITEMS && index != current {
+            continue;
+        }
+        let marker = if index == current { "● " } else { "" };
+        let item = MenuItem::with_id(
+            format!("{ID_SERVER_PREFIX}{index}"),
+            format!("{marker}{}", server.display_name()),
+            true,
+            None,
+        );
+        let _ = menu.append(&item);
+        shown += 1;
+    }
+    if cfg.configs.len() > MAX_SERVER_ITEMS {
+        let _ = menu.append(&PredefinedMenuItem::separator());
+        let _ = menu.append(&MenuItem::with_id(
+            ID_MORE_SERVERS,
+            format!("...超过 {MAX_SERVER_ITEMS} 个（共 {} 个）", cfg.configs.len()),
+            true,
+            None,
+        ));
+    }
+    // 固定条目：编辑服务器 / 从剪贴板导入
+    let _ = menu.append(&PredefinedMenuItem::separator());
+    let _ = menu.append(&tray.edit_servers);
+    let _ = menu.append(&PredefinedMenuItem::separator());
+    let _ = menu.append(&tray.import_clipboard);
+}
+
+/// 刷新菜单勾选/图标/tooltip/服务器子菜单（须在托盘线程调用）。
+fn refresh(state: &SharedTray) {
+    let guard = state.lock().expect("tray lock");
+    let Some(tray) = guard.as_ref() else {
+        return;
+    };
+    let cfg = tray.app.snapshot();
+    let menu = &tray.menu;
+    menu.proxy_disable.set_checked(!cfg.enabled);
+    menu.proxy_pac.set_checked(cfg.enabled && !cfg.global);
+    menu.proxy_global.set_checked(cfg.enabled && cfg.global);
+    menu.secure_pac.set_checked(cfg.secureLocalPac);
+    menu.share_lan.set_checked(cfg.shareOverLan);
+    menu.verbose_log.set_checked(cfg.isVerboseLogging);
+    menu.plugin_output.set_checked(cfg.showPluginOutput);
+    menu.auto_start.set_checked(ss_core::startup::is_auto_start(
+        &std::env::current_exe().unwrap_or_default(),
+    ));
+    let _ = tray.tray.set_tooltip(Some(truncate_tooltip(tooltip_text(&cfg))));
+    let _ = tray
+        .tray
+        .set_icon(Some(icon_for(&cfg, &tray.icons)));
+    rebuild_servers_menu(tray, &cfg);
+    tracing::debug!("tray menu refreshed");
+}
+
+fn handle_menu_event(state: &SharedTray, id: &str) {
+    let app = {
+        let guard = state.lock().expect("tray lock");
+        let Some(tray) = guard.as_ref() else {
+            return;
+        };
+        tray.app.clone()
+    };
+
+    match id {
+        // 对应 EnableItem_Click：只关开关，保留上次模式
+        ID_PROXY_DISABLE => app.send(Command::ToggleEnable(false)),
+        ID_PROXY_PAC => app.send(Command::SetProxyMode {
+            enabled: true,
+            global: false,
+        }),
+        ID_PROXY_GLOBAL => app.send(Command::SetProxyMode {
+            enabled: true,
+            global: true,
+        }),
+        ID_EDIT_SERVERS | ID_MORE_SERVERS => {
+            crate::bridge::send(UiCommand::OpenConfigWindow);
+        }
+        ID_IMPORT_CLIPBOARD => crate::bridge::send(UiCommand::ImportFromClipboard),
+        ID_COPY_PAC_URL => crate::bridge::send(UiCommand::CopyPacUrl),
+        ID_SECURE_PAC => {
+            let secure = !app.snapshot().secureLocalPac;
+            app.send(Command::SetSecureLocalPac(secure));
+        }
+        ID_EDIT_PAC_FILE => {
+            // 对应 TouchPACFile + FileReadyToOpen：文件不存在先生成
+            let dir = ss_core::working_dir();
+            let _ = ss_core::pac::touch_pac_files(&dir);
+            crate::bridge::reveal_in_explorer(&dir.join(ss_core::pac::PAC_FILE));
+        }
+        ID_EDIT_USER_RULE => {
+            let dir = ss_core::working_dir();
+            let _ = ss_core::pac::touch_pac_files(&dir);
+            crate::bridge::reveal_in_explorer(&dir.join(ss_core::pac::USER_RULE_FILE));
+        }
+        ID_SHARE_LAN => {
+            let enabled = !app.snapshot().shareOverLan;
+            app.send(Command::SetShareOverLan(enabled));
+        }
+        ID_AUTO_START => {
+            let exe = std::env::current_exe().unwrap_or_default();
+            let enable = !ss_core::startup::is_auto_start(&exe);
+            if let Err(e) = ss_core::startup::set_auto_start(&exe, enable) {
+                tracing::error!("failed to update autostart: {e:#}");
+            }
+        }
+        ID_SHOW_LOGS => crate::bridge::send(UiCommand::OpenLogWindow),
+        ID_VERBOSE_LOG => {
+            let verbose = !app.snapshot().isVerboseLogging;
+            app.send(Command::SetVerboseLogging(verbose));
+        }
+        ID_PLUGIN_OUTPUT => {
+            let show = !app.snapshot().showPluginOutput;
+            app.send(Command::SetShowPluginOutput(show));
+        }
+        ID_QUIT => app.send(Command::Quit),
+        _ => {
+            if let Some(index) = id.strip_prefix(ID_SERVER_PREFIX) {
+                if let Ok(index) = index.parse::<usize>() {
+                    app.send(Command::SelectServer(index));
+                }
+            }
+        }
+    }
+
+    // 本地状态（自启）可能已变化；其余项等 controller 的 ConfigChanged 再刷新
+    refresh(state);
+}
+
+// ---------------------------------------------------------------------------
+// 信号窗口与消息泵
+// ---------------------------------------------------------------------------
+
+/// 托盘线程的可变状态；只在托盘线程（窗口过程与消息泵）上访问。
+#[derive(Default)]
+struct TrayThread {
+    state: Option<SharedTray>,
+    /// 弹出菜单打开期间不做刷新（改菜单项会动到正在显示的菜单），关掉后补做
+    refresh_pending: bool,
+}
+
+thread_local! {
+    static TRAY: RefCell<TrayThread> = RefCell::new(TrayThread::default());
+}
+
+/// 本线程是否有弹出菜单正在显示。
+fn popup_menu_is_open() -> bool {
+    let class: Vec<u16> = POPUP_MENU_CLASS.encode_utf16().collect();
+    // SAFETY: 类名以 NUL 结尾；两个调用都只读取系统状态。
+    unsafe {
+        let popup = FindWindowW(class.as_ptr(), std::ptr::null());
+        !popup.is_null() && GetWindowThreadProcessId(popup, std::ptr::null_mut()) == GetCurrentThreadId()
+    }
+}
+
+/// 处理已入队的事件信号（须在托盘线程调用）。
+fn drain_signals() {
+    let signals = take_signals();
+    if !signals.is_empty() {
+        tracing::debug!("handling {} tray signal(s)", signals.len());
+    }
+    for signal in signals {
+        let Some(state) = TRAY.with(|tray| tray.borrow().state.clone()) else {
+            return;
+        };
+        match signal {
+            TraySignal::Menu(id) => handle_menu_event(&state, &id),
+            TraySignal::LeftDoubleClick => {
+                crate::bridge::send(UiCommand::OpenConfigWindow);
+            }
+            TraySignal::MiddleClick => crate::bridge::send(UiCommand::OpenLogWindow),
+            TraySignal::Click => refresh(&state),
+        }
+    }
+}
+
+unsafe extern "system" fn signal_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    match msg {
+        WM_APP_REFRESH => TRAY.with(|tray| {
+            let mut tray = tray.borrow_mut();
+            tray.refresh_pending = true;
+        }),
+        WM_APP_SIGNAL => drain_signals(),
+        WM_APP_QUIT => {
+            // SAFETY: 仅在本线程消息队列里登记退出。
+            unsafe { PostQuitMessage(0) };
+        }
+        WM_TIMER => {
+            // 兜底：定时器也会被模态循环正常分发
+            drain_signals();
+        }
+        _ => {
+            // SAFETY: 其余消息交还系统默认处理。
+            return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
+        }
+    }
+    // 刷新统一在这里做：弹出菜单打开时只挂起，关掉后由下一拍定时器补上
+    TRAY.with(|tray| {
+        let mut tray = tray.borrow_mut();
+        let pending = std::mem::take(&mut tray.refresh_pending);
+        if pending && !popup_menu_is_open() {
+            if let Some(state) = tray.state.clone() {
+                refresh(&state);
+            }
+        } else if pending {
+            tray.refresh_pending = true;
+        }
+    });
+    0
+}
+
+/// 创建接收信号的 message-only 窗口并挂上兜底定时器。
+///
+/// 创建失败即 panic：跨线程通知与定时器都落在这个窗口上，没有它托盘就收不到任何事件。
+fn create_signal_window() -> HWND {
+    let class_name: Vec<u16> = SIGNAL_WINDOW_CLASS.encode_utf16().collect();
+    // SAFETY: 结构体各字段均为有效值；类名以 NUL 结尾。
+    let class = unsafe {
+        WNDCLASSW {
+            lpfnWndProc: Some(signal_wnd_proc),
+            hInstance: GetModuleHandleW(std::ptr::null()),
+            lpszClassName: class_name.as_ptr(),
+            ..std::mem::zeroed()
+        }
+    };
+    // SAFETY: 类名以 NUL 结尾。重复注册同名类只会返回 0，不影响已注册的类。
+    unsafe {
+        RegisterClassW(&class);
+        let hwnd = CreateWindowExW(
+            0,
+            class_name.as_ptr(),
+            class_name.as_ptr(),
+            0,
+            0,
+            0,
+            0,
+            0,
+            HWND_MESSAGE,
+            std::ptr::null_mut(),
+            class.hInstance,
+            std::ptr::null_mut(),
+        );
+        if hwnd.is_null() {
+            panic!("failed to create tray signal window: {}", std::io::Error::last_os_error());
+        }
+        SetTimer(hwnd, SIGNAL_TIMER_ID, SIGNAL_TIMER_MS, None);
+        hwnd
+    }
+}
+
+/// Win32 消息泵：分发 tray-icon / muda / 信号窗口的消息，直到收到 WM_QUIT。
+fn pump(state: SharedTray) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        DispatchMessageW, GetMessageW, MSG, TranslateMessage,
+    };
+
+    let signal_hwnd = create_signal_window();
+    SIGNAL_HWND.store(signal_hwnd as isize, Ordering::Release);
+    TRAY.with(|tray| tray.borrow_mut().state = Some(state.clone()));
+
+    // 消息结构体清零即可；句柄参数传空表示取当前线程的全部消息。
+    let mut msg: MSG = unsafe { std::mem::zeroed() };
+    // GetMessageW 的返回值：-1 出错，0 收到 WM_QUIT，>0 正常。
+    // SAFETY: msg 有效；窗口过程里抛出的 panic 会沿 DispatchMessageW 向上传播。
+    unsafe {
+        while GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {
+            let _ = TranslateMessage(&msg);
+            let _ = DispatchMessageW(&msg);
+        }
+    }
+
+    // 收尾顺序：先停止接收通知，再拆窗口，最后销毁托盘图标
+    SIGNAL_HWND.store(0, Ordering::Release);
+    // SAFETY: 窗口与本定时器都由本线程创建。
+    unsafe {
+        KillTimer(signal_hwnd, SIGNAL_TIMER_ID);
+        let _ = DestroyWindow(signal_hwnd);
+    }
+    drop(TRAY.with(|tray| tray.borrow_mut().state.take()));
+}

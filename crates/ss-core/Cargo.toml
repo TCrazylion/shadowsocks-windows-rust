@@ -1,0 +1,51 @@
+[package]
+name = "ss-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Core (non-GUI) logic of the Shadowsocks Windows client rewrite: config, engine bridge, PAC, system proxy, SIP003 plugins"
+
+[dependencies]
+shadowsocks.workspace = true
+shadowsocks-service.workspace = true
+
+tokio.workspace = true
+futures.workspace = true
+
+serde.workspace = true
+serde_json.workspace = true
+
+base64.workspace = true
+url = "2"
+
+tracing.workspace = true
+tracing-subscriber.workspace = true
+tracing-log = "0.2"
+log.workspace = true
+
+winreg.workspace = true
+
+thiserror.workspace = true
+anyhow.workspace = true
+
+single-instance = "0.3"
+md-5.workspace = true
+getrandom = "0.3"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_System_JobObjects",
+    "Win32_System_SystemInformation",
+    "Win32_System_Threading",
+    "Win32_Security",
+    "Win32_Networking_WinInet",
+] }
+# 启用 aws-lc-sys 预编译 NASM 对象：无需在本机安装 NASM 即可构建加密后端
+# （shadowsocks-crypto → aws-lc；feature 在依赖图上合并生效）
+aws-lc-sys = { version = "0.47", features = ["prebuilt-nasm"] }
+
+[dev-dependencies]
+tempfile = "3"
+# 集成测试在进程内起 shadowsocks 服务端做回环验证
+shadowsocks-service = { workspace = true, features = ["server"] }

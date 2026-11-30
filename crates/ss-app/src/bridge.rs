@@ -1,0 +1,437 @@
+//! GPUI 主线程与托盘线程/控制器之间的桥。
+//!
+//! - [`UiCommand`]：托盘线程 → GPUI（开窗口、读剪贴板），经全局无界通道投递
+//! - 控制器事件：`AppHandle::subscribe()` → GPUI 异步任务消费 → 更新 [`AppModel`]
+//!   并 poke 托盘
+//! - [`AppModel`]：全局 GPUI Entity，持有最新配置与窗口句柄
+
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::OnceLock;
+
+use gpui_kit::component::notification::Notification;
+use gpui_kit::component::{TitleBar, WindowExt};
+use gpui_kit::prelude::*;
+use gpui_kit::*;
+use tokio::sync::broadcast::error::RecvError;
+use tokio::sync::mpsc;
+
+use ss_core::config::GuiConfig;
+use ss_core::controller::{AppHandle, Command, Event};
+
+use crate::windows::{config_window::ConfigWindow, log_window::LogWindow};
+
+/// 托盘线程发往 GPUI 主线程的命令。
+#[derive(Debug, Clone)]
+pub enum UiCommand {
+    OpenConfigWindow,
+    OpenLogWindow,
+    /// 读取剪贴板并导入 ss:// 链接（剪贴板只能在 GPUI 主线程读）
+    ImportFromClipboard,
+    /// 把当前 PAC URL 复制到剪贴板
+    CopyPacUrl,
+}
+
+static UI_TX: OnceLock<mpsc::UnboundedSender<UiCommand>> = OnceLock::new();
+
+/// 任意线程调用：向 GPUI 主线程发送 UI 命令。
+pub fn send(cmd: UiCommand) {
+    if let Some(tx) = UI_TX.get() {
+        let _ = tx.send(cmd);
+    }
+}
+
+/// 控制器已完成退出清理（供 main 判断是否需要补做清理）。
+static QUIT_READY: AtomicBool = AtomicBool::new(false);
+
+pub fn quit_ready() -> bool {
+    QUIT_READY.load(Ordering::SeqCst)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WindowKind {
+    Config,
+    Log,
+}
+
+/// 全局应用模型（GPUI Entity）。
+pub struct AppModel {
+    pub app: AppHandle,
+    pub cfg: GuiConfig,
+    pub config_window: Option<AnyWindowHandle>,
+    pub log_window: Option<AnyWindowHandle>,
+    /// 监听窗口关闭；Subscription 被 drop 即取消，必须一直持有
+    _on_window_closed: Subscription,
+}
+
+impl AppModel {
+    /// 创建应用模型并开始监听窗口关闭。
+    pub fn new(app: AppHandle, cx: &mut Context<Self>) -> Self {
+        let cfg = app.snapshot();
+        // 用弱引用回到自己，不依赖全局单例：窗口关闭时清掉对应句柄
+        let weak = cx.entity().downgrade();
+        let on_window_closed = cx.on_window_closed(move |cx, window_id| {
+            let _ = weak.update(cx, |model, cx| {
+                model.forget_window(window_id);
+                cx.notify();
+            });
+        });
+        Self {
+            app,
+            cfg,
+            config_window: None,
+            log_window: None,
+            _on_window_closed: on_window_closed,
+        }
+    }
+
+    fn handle(&self, kind: WindowKind) -> Option<AnyWindowHandle> {
+        match kind {
+            WindowKind::Config => self.config_window,
+            WindowKind::Log => self.log_window,
+        }
+    }
+
+    fn set_handle(&mut self, kind: WindowKind, handle: Option<AnyWindowHandle>) {
+        match kind {
+            WindowKind::Config => self.config_window = handle,
+            WindowKind::Log => self.log_window = handle,
+        }
+    }
+
+    /// 窗口关闭时清除句柄（TitleBar 关闭按钮 / 系统关闭 / 窗口自行 remove）。
+    fn forget_window(&mut self, window_id: WindowId) {
+        let is = |handle: &Option<AnyWindowHandle>| {
+            handle
+                .as_ref()
+                .is_some_and(|handle| handle.window_id() == window_id)
+        };
+        if is(&self.config_window) {
+            self.config_window = None;
+        }
+        if is(&self.log_window) {
+            self.log_window = None;
+        }
+    }
+}
+
+static APP_MODEL: OnceLock<Entity<AppModel>> = OnceLock::new();
+
+pub fn model() -> Entity<AppModel> {
+    APP_MODEL.get().expect("bridge not initialized").clone()
+}
+
+/// 在 GPUI 启动闭包中调用：建立通道、实体与事件泵。
+///
+/// `startup_error`：控制器启动服务时的错误。那时还没有事件订阅者，走事件会丢失，
+/// 由这里补展示。
+pub fn init(cx: &mut App, app: AppHandle, startup_error: Option<String>) {
+    // 组件库的全局状态（主题、输入法、各类注册），必须先于任何 component 的调用
+    gpui_kit::init(cx);
+    // 托盘应用：关掉所有窗口也不退出，只在托盘菜单"退出"时调用 cx.quit()
+    cx.set_quit_mode(QuitMode::Explicit);
+
+    let (ui_tx, mut ui_rx) = mpsc::unbounded_channel::<UiCommand>();
+    let _ = UI_TX.set(ui_tx);
+
+    let setup_needed = needs_setup_window(&app.snapshot());
+    let entity = cx.new(|cx| AppModel::new(app.clone(), cx));
+    let _ = APP_MODEL.set(entity);
+
+    // 控制器事件泵
+    let mut events = app.subscribe();
+    cx.spawn(async move |cx: &mut AsyncApp| {
+        loop {
+            match events.recv().await {
+                Ok(event) => {
+                    if handle_event(event, cx).await {
+                        return;
+                    }
+                }
+                Err(RecvError::Lagged(n)) => tracing::warn!("skipped {n} controller events"),
+                Err(RecvError::Closed) => return,
+            }
+        }
+    })
+    .detach();
+
+    // UI 命令泵（托盘 → 主线程）
+    cx.spawn(async move |cx: &mut AsyncApp| {
+        while let Some(cmd) = ui_rx.recv().await {
+            cx.update(|cx| match cmd {
+                UiCommand::OpenConfigWindow => {
+                    open_config_window(cx);
+                }
+                UiCommand::OpenLogWindow => {
+                    open_log_window(cx);
+                }
+                UiCommand::ImportFromClipboard => import_from_clipboard(cx),
+                UiCommand::CopyPacUrl => copy_pac_url(cx),
+            });
+        }
+    })
+    .detach();
+
+    // 首次运行、或当前服务器尚未配置时自动打开配置窗口：
+    // 没有服务器程序无从工作，那正是要去的地方（对应 MenuViewController 构造函数的 firstRun）
+    if setup_needed {
+        open_config_window(cx);
+    }
+    if let Some(error) = startup_error {
+        show_error(cx, error);
+    }
+
+    // 冒烟测试用：先制造一次配置变化（事件 → 托盘刷新），到点后走与托盘"退出"
+    // 相同的清理路径退出
+    if let Some(seconds) = exit_after_seconds() {
+        let app = model().read(cx).app.clone();
+        cx.spawn(async move |cx: &mut AsyncApp| {
+            let prefs = app.snapshot().logViewer;
+            app.send(Command::SaveLogViewerConfig(prefs));
+            cx.background_executor()
+                .timer(std::time::Duration::from_secs(seconds))
+                .await;
+            app.send(Command::Quit);
+        })
+        .detach();
+    }
+}
+
+/// `SS_RUST_EXIT_AFTER=<秒>`：未设置或无法解析时为 None。
+fn exit_after_seconds() -> Option<u64> {
+    std::env::var("SS_RUST_EXIT_AFTER")
+        .ok()
+        .and_then(|value| value.trim().parse().ok())
+        .filter(|seconds| *seconds > 0)
+}
+
+/// 返回 true 表示收到 QuitReady。
+async fn handle_event(event: Event, cx: &mut AsyncApp) -> bool {
+    match event {
+        Event::ConfigChanged(cfg) => {
+            cx.update(|cx| {
+                model().update(cx, |model, cx| {
+                    model.cfg = *cfg;
+                    cx.notify();
+                });
+                crate::tray::poke();
+            });
+        }
+        Event::ServersImported { count, legacy } => {
+            cx.update(|cx| import_result(cx, count, legacy));
+        }
+        Event::Errored(message) => {
+            cx.update(|cx| show_error(cx, message));
+        }
+        Event::QuitReady => {
+            QUIT_READY.store(true, Ordering::SeqCst);
+            cx.update(|cx| cx.quit());
+            return true;
+        }
+    }
+    false
+}
+
+// ---------------------------------------------------------------------------
+// 窗口管理（单例：已打开则前置）
+// ---------------------------------------------------------------------------
+
+pub(crate) fn open_config_window(cx: &mut App) -> Option<AnyWindowHandle> {
+    open_window(
+        cx,
+        WindowKind::Config,
+        config_window_options(),
+        |app, model, window, cx| cx.new(|cx| ConfigWindow::new(app, model, window, cx)),
+    )
+}
+
+fn open_log_window(cx: &mut App) -> Option<AnyWindowHandle> {
+    open_window(
+        cx,
+        WindowKind::Log,
+        log_window_options(),
+        |app, _, window, cx| cx.new(|cx| LogWindow::new(app, window, cx)),
+    )
+}
+
+fn open_window<V: Render>(
+    cx: &mut App,
+    kind: WindowKind,
+    options: WindowOptions,
+    build: impl FnOnce(AppHandle, Entity<AppModel>, &mut Window, &mut App) -> Entity<V>,
+) -> Option<AnyWindowHandle> {
+    let model = model();
+    if let Some(handle) = model.read(cx).handle(kind) {
+        if handle
+            .update(cx, |_, window, _| window.activate_window())
+            .is_ok()
+        {
+            return Some(handle);
+        }
+    }
+
+    let app = model.read(cx).app.clone();
+    match gpui_kit::open_window(options, cx, |window, cx| build(app, model.clone(), window, cx)) {
+        Ok((handle, _)) => {
+            model.update(cx, |model, cx| {
+                model.set_handle(kind, Some(handle));
+                cx.notify();
+            });
+            Some(handle)
+        }
+        Err(e) => {
+            tracing::error!("failed to open window: {e}");
+            None
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 面向用户的提示
+// ---------------------------------------------------------------------------
+
+/// 对应 C# 的 MessageBox / BalloonTip：对话框需要一个窗口承载，没有窗口时打开日志窗口。
+fn show_dialog(
+    window: &mut Window,
+    cx: &mut App,
+    title: &'static str,
+    message: impl Into<SharedString>,
+) {
+    let message: SharedString = message.into();
+    window.open_alert_dialog(cx, move |alert, _, _| {
+        alert.title(title).description(message.clone()).ok_text("确定")
+    });
+}
+
+/// 启动时是否自动打开配置窗口：首次运行，或当前服务器还没有填地址。
+pub(crate) fn needs_setup_window(cfg: &GuiConfig) -> bool {
+    cfg.firstRun
+        || cfg
+            .current_server()
+            .is_none_or(|server| server.server.trim().is_empty())
+}
+
+/// 需要用户处理的错误：有窗口开着就在其中提示，否则打开配置窗口。
+///
+/// 端口被占、保存失败这类问题都要回到配置窗口处理，所以由它充当错误的宿主；
+/// 日志窗口只在它已经开着时借用，不会为了弹一个错误而无故出现。
+fn show_error(cx: &mut App, message: impl Into<SharedString>) {
+    let model = model();
+    let existing = model
+        .read(cx)
+        .handle(WindowKind::Config)
+        .or_else(|| model.read(cx).handle(WindowKind::Log));
+    let handle = existing.or_else(|| open_config_window(cx));
+    if let Some(handle) = handle {
+        let message = message.into();
+        let _ = handle.update(cx, |_, window, cx| {
+            show_dialog(window, cx, "Shadowsocks 错误", message)
+        });
+    }
+}
+
+/// 导入完成后打开配置窗口并反馈结果（对应 ImportURLItem_Click）。
+fn import_result(cx: &mut App, count: usize, legacy: usize) {
+    let handle = open_config_window(cx);
+    let Some(handle) = handle else {
+        return;
+    };
+    let _ = handle.update(cx, |_, window, cx| {
+        if count == 0 {
+            show_dialog(window, cx, "从剪贴板导入链接", "导入失败，请检查链接是否有效");
+            return;
+        }
+        let mut text = format!("已导入 {count} 个服务器");
+        if legacy > 0 {
+            text.push_str(&format!(
+                "，其中 {legacy} 个来自旧版 ss:// 链接（5.0 起将不再支持，请尽快更新）"
+            ));
+        }
+        window.push_notification(Notification::info(text), cx);
+    });
+}
+
+fn import_from_clipboard(cx: &mut App) {
+    let text = cx
+        .read_from_clipboard()
+        .and_then(|item| item.text())
+        .filter(|text| !text.trim().is_empty());
+    let Some(text) = text else {
+        if let Some(handle) = open_config_window(cx) {
+            let _ = handle.update(cx, |_, window, cx| {
+                show_dialog(window, cx, "从剪贴板导入链接", "剪贴板中没有文本")
+            });
+        }
+        return;
+    };
+    model().read(cx).app.send(Command::ImportServersFromText(text));
+}
+
+fn copy_pac_url(cx: &mut App) {
+    let model = model();
+    let url = model.read(cx).app.pac_url();
+    if url.is_empty() {
+        show_error(cx, "当前未使用 PAC 模式，没有可复制的 PAC URL");
+        return;
+    }
+    cx.write_to_clipboard(ClipboardItem::new_string(url));
+    // 有窗口开着就提示一下，没有则不为了提示而开窗
+    let open = model
+        .read(cx)
+        .handle(WindowKind::Config)
+        .or_else(|| model.read(cx).handle(WindowKind::Log));
+    if let Some(handle) = open {
+        let _ = handle.update(cx, |_, window, cx| {
+            window.push_notification(Notification::info("已复制 PAC URL"), cx)
+        });
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 窗口选项
+// ---------------------------------------------------------------------------
+
+/// 在资源管理器中定位文件（对应 C# 的 `explorer.exe /select,<path>`）。
+/// 只给路径加引号并原样传入，含空格的路径才不会被拆开。
+pub fn reveal_in_explorer(path: &std::path::Path) {
+    let mut command = std::process::Command::new("explorer.exe");
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        command.raw_arg(format!("/select,\"{}\"", path.display()));
+    }
+    #[cfg(not(windows))]
+    command.arg(format!("/select,{}", path.display()));
+    if let Err(e) = command.spawn() {
+        tracing::warn!("failed to open explorer: {e}");
+    }
+}
+
+pub fn config_window_options() -> WindowOptions {
+    WindowOptions {
+        window_bounds: Some(WindowBounds::Windowed(Bounds {
+            origin: point(px(180.), px(140.)),
+            size: size(px(940.), px(640.)),
+        })),
+        window_min_size: Some(size(px(760.), px(520.))),
+        titlebar: Some(TitlebarOptions {
+            title: Some("编辑服务器".into()),
+            ..TitleBar::title_bar_options()
+        }),
+        ..TitleBar::window_options()
+    }
+}
+
+pub fn log_window_options() -> WindowOptions {
+    WindowOptions {
+        window_bounds: Some(WindowBounds::Windowed(Bounds {
+            origin: point(px(320.), px(180.)),
+            size: size(px(860.), px(520.)),
+        })),
+        window_min_size: Some(size(px(600.), px(360.))),
+        titlebar: Some(TitlebarOptions {
+            title: Some("日志查看器".into()),
+            ..TitleBar::title_bar_options()
+        }),
+        ..TitleBar::window_options()
+    }
+}

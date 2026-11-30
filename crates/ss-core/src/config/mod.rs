@@ -1,0 +1,583 @@
+//! 配置模型：与 C# 客户端的 `gui-config.json` 字段级兼容。
+//!
+//! 字段名一律沿用 C# 序列化输出（JSON.NET 按字段名原样输出），
+//! 因此 C# 版与本程序可互换读取对方落盘的配置文件。
+
+// 字段名保持 C# 原样（JSON 兼容），不按 Rust 命名风格重命名
+#![allow(non_snake_case)]
+
+mod server;
+
+pub use server::{Server, SERVER_DEFAULT_METHOD, SERVER_DEFAULT_PORT};
+
+use serde::{Deserialize, Serialize};
+use std::path::Path;
+
+const CONFIG_FILE: &str = "gui-config.json";
+
+// ---------------------------------------------------------------------------
+// 宽松反序列化：C# 版用 JSON.NET，null / 数字 / 数字字符串都能读进对应字段。
+// serde 默认遇到 `"localPort": "1080"` 或 `"remarks": null` 会让整份配置解析失败，
+// 这里对齐 JSON.NET 的宽容度，保证旧配置能直接迁移。
+// ---------------------------------------------------------------------------
+
+/// 字符串字段：null / 数字 / 布尔一律当作文本。
+pub(crate) fn deserialize_string_lenient<'de, D>(deserializer: D) -> Result<String, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    use serde::Deserialize;
+    match serde_json::Value::deserialize(deserializer)? {
+        serde_json::Value::Null => Ok(String::new()),
+        serde_json::Value::String(s) => Ok(s),
+        serde_json::Value::Number(n) => Ok(n.to_string()),
+        serde_json::Value::Bool(b) => Ok(b.to_string()),
+        other => Err(serde::de::Error::custom(format!(
+            "expected a string, got {other}"
+        ))),
+    }
+}
+
+/// 整数字段：数值或数值字符串（`"1080"`）均可；越界仍然报错。
+macro_rules! lenient_number {
+    ($name:ident, $ty:ty) => {
+        pub(crate) fn $name<'de, D>(deserializer: D) -> Result<$ty, D::Error>
+        where
+            D: serde::Deserializer<'de>,
+        {
+            use serde::Deserialize;
+            let value = serde_json::Value::deserialize(deserializer)?;
+            let parsed = match &value {
+                serde_json::Value::Number(n) => n
+                    .as_u64()
+                    .and_then(|v| <$ty>::try_from(v).ok())
+                    .or_else(|| n.as_i64().and_then(|v| <$ty>::try_from(v).ok())),
+                serde_json::Value::String(s) => s.trim().parse::<$ty>().ok(),
+                // 与 JSON.NET 一致：值类型遇到 null 保留默认值
+                serde_json::Value::Null => Some(<$ty>::default()),
+                _ => None,
+            };
+            parsed.ok_or_else(|| serde::de::Error::custom(format!("invalid number {value}")))
+        }
+    };
+}
+
+lenient_number!(deserialize_u8_lenient, u8);
+lenient_number!(deserialize_u16_lenient, u16);
+lenient_number!(deserialize_u32_lenient, u32);
+lenient_number!(deserialize_i32_lenient, i32);
+
+/// 服务器超时上限（秒），对应 `Server.MaxServerTimeoutSec`。
+pub const MAX_SERVER_TIMEOUT_SEC: u32 = 20;
+/// 转发代理超时上限（秒），对应 `ForwardProxyConfig.MaxProxyTimeoutSec`。
+pub const MAX_PROXY_TIMEOUT_SEC: u32 = 10;
+
+// ---------------------------------------------------------------------------
+// 嵌套配置（对应 Model/ 下的小配置类）
+// ---------------------------------------------------------------------------
+
+/// 对应 `Model/HotkeyConfig.cs`。格式：`Ctrl+Shift+X`。
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct HotkeyConfig {
+    #[serde(deserialize_with = "deserialize_string_lenient")]
+    pub SwitchSystemProxy: String,
+    #[serde(deserialize_with = "deserialize_string_lenient")]
+    pub SwitchSystemProxyMode: String,
+    #[serde(deserialize_with = "deserialize_string_lenient")]
+    pub SwitchAllowLan: String,
+    #[serde(deserialize_with = "deserialize_string_lenient")]
+    pub ShowLogs: String,
+    #[serde(deserialize_with = "deserialize_string_lenient")]
+    pub ServerMoveUp: String,
+    #[serde(deserialize_with = "deserialize_string_lenient")]
+    pub ServerMoveDown: String,
+    pub RegHotkeysAtStartup: bool,
+}
+
+/// 对应 `Model/ForwardProxyConfig.cs`。`proxyType`: 0 = SOCKS5, 1 = HTTP。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ForwardProxyConfig {
+    pub useProxy: bool,
+    #[serde(deserialize_with = "deserialize_u8_lenient")]
+    pub proxyType: u8,
+    #[serde(deserialize_with = "deserialize_string_lenient")]
+    pub proxyServer: String,
+    #[serde(deserialize_with = "deserialize_u16_lenient")]
+    pub proxyPort: u16,
+    #[serde(deserialize_with = "deserialize_u32_lenient")]
+    pub proxyTimeout: u32,
+    pub useAuth: bool,
+    #[serde(deserialize_with = "deserialize_string_lenient")]
+    pub authUser: String,
+    #[serde(deserialize_with = "deserialize_string_lenient")]
+    pub authPwd: String,
+}
+
+impl Default for ForwardProxyConfig {
+    fn default() -> Self {
+        Self {
+            useProxy: false,
+            proxyType: 0,
+            proxyServer: String::new(),
+            proxyPort: 0,
+            proxyTimeout: 3,
+            useAuth: false,
+            authUser: String::new(),
+            authPwd: String::new(),
+        }
+    }
+}
+
+/// 对应 `Model/LogViewerConfig.cs`（仅保留布尔项；字体/颜色由本程序 GUI 自理，
+/// 旧文件中的对应字段反序列化时忽略）。
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LogViewerConfig {
+    pub topMost: bool,
+    pub wrapText: bool,
+    pub toolbarShown: bool,
+}
+
+// ---------------------------------------------------------------------------
+// 主配置
+// ---------------------------------------------------------------------------
+
+/// 对应 `Model/Configuration.cs`。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct GuiConfig {
+    #[serde(deserialize_with = "deserialize_string_lenient")]
+    pub version: String,
+    pub configs: Vec<Server>,
+    pub onlineConfigSource: Vec<String>,
+
+    /// 设定了 strategy 时 index 被忽略
+    #[serde(deserialize_with = "deserialize_string_lenient")]
+    pub strategy: String,
+    #[serde(deserialize_with = "deserialize_i32_lenient")]
+    pub index: i32,
+    pub global: bool,
+    pub enabled: bool,
+    pub shareOverLan: bool,
+    pub firstRun: bool,
+    #[serde(deserialize_with = "deserialize_u16_lenient")]
+    pub localPort: u16,
+    pub portableMode: bool,
+    pub showPluginOutput: bool,
+    #[serde(deserialize_with = "deserialize_string_lenient")]
+    pub pacUrl: String,
+
+    pub useOnlinePac: bool,
+    pub secureLocalPac: bool,
+    pub regeneratePacOnUpdate: bool,
+    pub autoCheckUpdate: bool,
+    pub checkPreRelease: bool,
+    #[serde(deserialize_with = "deserialize_string_lenient")]
+    pub skippedUpdateVersion: String,
+    pub isVerboseLogging: bool,
+
+    // ---- 隐藏选项（hidden options）----
+    pub isIPv6Enabled: bool,
+    pub generateLegacyUrl: bool,
+    #[serde(deserialize_with = "deserialize_string_lenient")]
+    pub geositeUrl: String,
+    #[serde(deserialize_with = "deserialize_string_lenient")]
+    pub geositeSha256sumUrl: String,
+    pub geositeDirectGroups: Vec<String>,
+    pub geositeProxiedGroups: Vec<String>,
+    pub geositePreferDirect: bool,
+    #[serde(deserialize_with = "deserialize_string_lenient")]
+    pub userAgent: String,
+
+    pub logViewer: LogViewerConfig,
+    pub proxy: ForwardProxyConfig,
+    pub hotkey: HotkeyConfig,
+
+    // ---- 本程序新增（C# 版会忽略未知字段，双向迁移安全）----
+    /// PAC HTTP 服务独立端口。C# 版在主端口复用嗅探分发；引擎的 SOCKS 端口
+    /// 无法插入自定义路径，故 PAC 单独监听。
+    #[serde(deserialize_with = "deserialize_u16_lenient")]
+    pub pacPort: u16,
+}
+
+impl Default for GuiConfig {
+    fn default() -> Self {
+        Self {
+            version: crate::APP_VERSION.to_string(),
+            configs: Vec::new(),
+            onlineConfigSource: Vec::new(),
+            strategy: String::new(),
+            index: 0,
+            global: false,
+            enabled: false,
+            shareOverLan: false,
+            firstRun: true,
+            localPort: 1080,
+            portableMode: true,
+            showPluginOutput: false,
+            pacUrl: String::new(),
+            useOnlinePac: false,
+            secureLocalPac: true,
+            regeneratePacOnUpdate: true,
+            autoCheckUpdate: false,
+            checkPreRelease: false,
+            skippedUpdateVersion: String::new(),
+            isVerboseLogging: false,
+            isIPv6Enabled: false,
+            generateLegacyUrl: false,
+            geositeUrl: String::new(),
+            geositeSha256sumUrl: String::new(),
+            geositeDirectGroups: vec![
+                "private".to_string(),
+                "cn".to_string(),
+                "geolocation-!cn@cn".to_string(),
+            ],
+            geositeProxiedGroups: vec!["geolocation-!cn".to_string()],
+            geositePreferDirect: false,
+            userAgent: "ShadowsocksWindows/$version".to_string(),
+            logViewer: LogViewerConfig::default(),
+            proxy: ForwardProxyConfig::default(),
+            hotkey: HotkeyConfig::default(),
+            pacPort: 8090,
+        }
+    }
+}
+
+impl GuiConfig {
+    pub fn current_server(&self) -> Option<&Server> {
+        self.configs.get(self.index.max(0) as usize)
+    }
+
+    pub fn current_server_or_default(&self) -> Server {
+        self.current_server().cloned().unwrap_or_default()
+    }
+
+    /// 对应 `Configuration.Load()`：读取配置文件，失败则返回默认配置。
+    /// 无论哪个分支，返回前都会经过 [`GuiConfig::process`]（C# 中由调用方紧跟调用）。
+    ///
+    /// 文件无法解析时先复制为 `gui-config.json.bak`，避免之后的保存把用户
+    /// 原有的服务器列表覆盖掉。
+    pub fn load(dir: &Path) -> GuiConfig {
+        let path = dir.join(CONFIG_FILE);
+        let mut cfg = match std::fs::read_to_string(&path) {
+            Ok(content) => match serde_json::from_str::<GuiConfig>(&content) {
+                Ok(cfg) => cfg,
+                Err(e) => {
+                    tracing::error!("failed to parse {}: {e}", path.display());
+                    let backup = dir.join(format!("{CONFIG_FILE}.bak"));
+                    match std::fs::copy(&path, &backup) {
+                        Ok(_) => tracing::info!("unreadable config kept as {}", backup.display()),
+                        Err(e) => tracing::warn!("failed to back up config: {e}"),
+                    }
+                    Self::default()
+                }
+            },
+            // 文件不存在是正常的首次运行；其他读错误也只记日志
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                tracing::warn!("failed to read {}: {e}", path.display());
+                Self::default()
+            }
+            Err(_) => Self::default(),
+        };
+        cfg.process();
+        cfg
+    }
+
+    /// 对应 `Configuration.Process()`：加载后的规范化。
+    pub fn process(&mut self) {
+        self.version = crate::APP_VERSION.to_string();
+        if self.configs.is_empty() {
+            self.configs.push(Server::default());
+        }
+        if self.index == -1 && self.strategy.is_empty() {
+            self.index = 0;
+        }
+        if self.index >= self.configs.len() as i32 {
+            self.index = self.configs.len() as i32 - 1;
+        }
+        if self.index < 0 {
+            self.index = 0;
+        }
+        // 端口缺失/损坏（null → 0）时回到默认值；PAC 端口不得与主端口相同
+        if self.localPort == 0 {
+            self.localPort = 1080;
+        }
+        if self.pacPort == 0 || self.pacPort == self.localPort {
+            self.pacPort = if self.localPort == 8090 { 8091 } else { 8090 };
+        }
+    }
+
+    /// 对应 `Configuration.Save()` 开头的 `SortByOnlineConfig`：无分组服务器排前
+    /// （组内与组间均保持原相对顺序）。
+    ///
+    /// 同时重映射 `index`，保证排序后选中的仍是同一台服务器；否则内存中的下标
+    /// 与落盘顺序不一致，重启后选中项会漂移。
+    pub fn sort_servers(&mut self) {
+        let selected = usize::try_from(self.index).ok();
+        let mut indexed: Vec<(usize, Server)> = self.configs.drain(..).enumerate().collect();
+        indexed.sort_by_key(|(_, server)| !server.group.is_empty());
+        if let Some(old) = selected {
+            if let Some(new) = indexed.iter().position(|(i, _)| *i == old) {
+                self.index = new as i32;
+            }
+        }
+        self.configs = indexed.into_iter().map(|(_, server)| server).collect();
+    }
+
+    /// 对应 `Configuration.Save()`。
+    pub fn save(&mut self, dir: &Path) -> std::io::Result<()> {
+        self.sort_servers();
+
+        let path = dir.join(CONFIG_FILE);
+        let json = serde_json::to_string_pretty(self)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+        // 先写临时文件再原子替换，避免崩溃损坏配置
+        let tmp = dir.join(format!("{CONFIG_FILE}.tmp"));
+        std::fs::write(&tmp, json.as_bytes())?;
+        std::fs::rename(&tmp, &path)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 校验（对应 Configuration.Check* 抛异常逻辑）
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, thiserror::Error)]
+pub enum ConfigError {
+    #[error("port out of range")]
+    PortOutOfRange,
+    #[error("port can't be 8123")]
+    ReservedPort,
+    #[error("password can not be blank")]
+    BlankPassword,
+    #[error("server IP can not be blank")]
+    BlankServer,
+    #[error("timeout is invalid, it should not exceed {0} seconds")]
+    InvalidTimeout(u32),
+}
+
+pub fn check_port(port: u16) -> Result<(), ConfigError> {
+    if port == 0 {
+        return Err(ConfigError::PortOutOfRange);
+    }
+    Ok(())
+}
+
+pub fn check_local_port(port: u16) -> Result<(), ConfigError> {
+    check_port(port)?;
+    if port == 8123 {
+        return Err(ConfigError::ReservedPort);
+    }
+    Ok(())
+}
+
+pub fn check_timeout(timeout: u32, max: u32) -> Result<(), ConfigError> {
+    if timeout == 0 || timeout > max {
+        return Err(ConfigError::InvalidTimeout(max));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_matches_csharp_defaults() {
+        let c = GuiConfig::default();
+        assert_eq!(c.localPort, 1080);
+        assert!(c.portableMode);
+        assert!(c.secureLocalPac);
+        assert!(c.regeneratePacOnUpdate);
+        assert!(c.firstRun);
+        assert_eq!(c.geositeDirectGroups, ["private", "cn", "geolocation-!cn@cn"]);
+        assert_eq!(c.geositeProxiedGroups, ["geolocation-!cn"]);
+        assert_eq!(c.proxy.proxyTimeout, 3);
+        assert_eq!(c.proxy.proxyType, 0);
+    }
+
+    /// C# 版落盘的真实 JSON 结构片段，验证兼容读取。
+    #[test]
+    fn parses_csharp_json() {
+        let json = r#"{
+          "version": "4.4.1.0",
+          "configs": [
+            {
+              "server": "192.168.100.1",
+              "server_port": 8888,
+              "password": "test",
+              "method": "aes-256-gcm",
+              "plugin": "obfs-local",
+              "plugin_opts": "obfs=http",
+              "plugin_args": "",
+              "remarks": " Remarks 测试 ",
+              "group": "G",
+              "timeout": 5,
+              "warnLegacyUrl": false
+            }
+          ],
+          "onlineConfigSource": [],
+          "strategy": "",
+          "index": 0,
+          "global": false,
+          "enabled": true,
+          "shareOverLan": false,
+          "firstRun": false,
+          "localPort": 1080,
+          "portableMode": true,
+          "showPluginOutput": false,
+          "pacUrl": "",
+          "useOnlinePac": false,
+          "secureLocalPac": true,
+          "regeneratePacOnUpdate": true,
+          "autoCheckUpdate": false,
+          "checkPreRelease": false,
+          "skippedUpdateVersion": "",
+          "isVerboseLogging": false,
+          "isIPv6Enabled": false,
+          "generateLegacyUrl": false,
+          "geositeUrl": "",
+          "geositeSha256sumUrl": "",
+          "geositeDirectGroups": ["private","cn","geolocation-!cn@cn"],
+          "geositeProxiedGroups": ["geolocation-!cn"],
+          "geositePreferDirect": false,
+          "userAgent": "ShadowsocksWindows/4.4.1.0",
+          "logViewer": {
+            "topMost": true, "wrapText": false, "toolbarShown": false,
+            "Font": {"Name": "Consolas"}, "BackgroundColor": "Black"
+          },
+          "proxy": {"useProxy": false, "proxyType": 0, "proxyServer": "", "proxyPort": 0,
+                    "proxyTimeout": 3, "useAuth": false, "authUser": "", "authPwd": ""},
+          "hotkey": {"SwitchSystemProxy": "", "SwitchSystemProxyMode": "", "SwitchAllowLan": "",
+                     "ShowLogs": "", "ServerMoveUp": "", "ServerMoveDown": "",
+                     "RegHotkeysAtStartup": false}
+        }"#;
+        let cfg: GuiConfig = serde_json::from_str(json).unwrap();
+        assert!(cfg.enabled);
+        assert!(cfg.logViewer.topMost);
+        let s = &cfg.configs[0];
+        assert_eq!(s.server, "192.168.100.1");
+        assert_eq!(s.server_port, 8888);
+        assert_eq!(s.plugin, "obfs-local");
+        assert_eq!(s.plugin_opts, "obfs=http");
+        assert_eq!(s.timeout, 5);
+        assert_eq!(cfg.current_server().unwrap().method, "aes-256-gcm");
+    }
+
+    #[test]
+    fn unknown_fields_are_ignored() {
+        let json = r#"{"localPort": 8388, "futureField": [1,2,3]}"#;
+        let cfg: GuiConfig = serde_json::from_str(json).unwrap();
+        assert_eq!(cfg.localPort, 8388);
+    }
+
+    #[test]
+    fn save_roundtrip_keeps_compatible_shape() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = GuiConfig::default();
+        cfg.configs.push(Server::default());
+        cfg.firstRun = false;
+        cfg.save(dir.path()).unwrap();
+        let reloaded: GuiConfig =
+            serde_json::from_str(&std::fs::read_to_string(dir.path().join(CONFIG_FILE)).unwrap())
+                .unwrap();
+        assert_eq!(reloaded.localPort, cfg.localPort);
+        assert_eq!(reloaded.configs.len(), 1);
+        assert!(!reloaded.firstRun);
+    }
+
+    #[test]
+    fn sort_by_online_config_groups_last() {
+        let mut cfg = GuiConfig::default();
+        let s = |server: &str, group: &str| Server {
+            server: server.into(),
+            group: group.into(),
+            ..Default::default()
+        };
+        cfg.configs = vec![s("a", "G1"), s("b", ""), s("c", "G2"), s("d", "")];
+        let dir = tempfile::tempdir().unwrap();
+        cfg.save(dir.path()).unwrap();
+        let reloaded: GuiConfig =
+            serde_json::from_str(&std::fs::read_to_string(dir.path().join(CONFIG_FILE)).unwrap())
+                .unwrap();
+        let servers: Vec<&str> = reloaded.configs.iter().map(|s| s.server.as_str()).collect();
+        assert_eq!(servers, ["b", "d", "a", "c"]);
+    }
+
+    /// 排序后选中的服务器不能变：否则重启后（从排序后的文件加载）选中项会漂移。
+    #[test]
+    fn save_keeps_selected_server_after_sorting() {
+        let mut cfg = GuiConfig::default();
+        let s = |server: &str, group: &str| Server {
+            server: server.into(),
+            group: group.into(),
+            ..Default::default()
+        };
+        cfg.configs = vec![s("a", "G1"), s("b", ""), s("c", "G2"), s("d", "")];
+        cfg.index = 2; // c
+        let dir = tempfile::tempdir().unwrap();
+        cfg.save(dir.path()).unwrap();
+        assert_eq!(cfg.index, 3);
+        let reloaded = GuiConfig::load(dir.path());
+        assert_eq!(reloaded.current_server().unwrap().server, "c");
+    }
+
+    /// JSON.NET 对类型很宽容：数字字符串 / null 不能让整份配置解析失败。
+    #[test]
+    fn lenient_types_like_json_net() {
+        let json = r#"{
+          "version": 4, "strategy": null, "index": "0", "localPort": "1080", "pacPort": null,
+          "pacUrl": null, "userAgent": 1,
+          "configs": [{"server": "example.com", "server_port": "8388", "password": "p",
+                       "method": "aes-256-gcm", "plugin": null, "plugin_args": 5, "timeout": "7"}],
+          "proxy": {"proxyType": "1", "proxyPort": "8080", "proxyTimeout": 3}
+        }"#;
+        let mut cfg: GuiConfig = serde_json::from_str(json).unwrap();
+        assert_eq!(cfg.version, "4");
+        assert!(cfg.strategy.is_empty() && cfg.pacUrl.is_empty());
+        assert_eq!(cfg.localPort, 1080);
+        assert_eq!(cfg.userAgent, "1");
+        let server = &cfg.configs[0];
+        assert_eq!(server.server_port, 8388);
+        assert_eq!(server.timeout, 7);
+        assert_eq!(server.plugin_args, "5");
+        assert!(server.plugin.is_empty());
+        assert_eq!(cfg.proxy.proxyType, 1);
+        assert_eq!(cfg.proxy.proxyPort, 8080);
+        // null 的 pacPort 落到 0，由 process() 回到默认值
+        cfg.process();
+        assert_eq!(cfg.pacPort, 8090);
+    }
+
+    #[test]
+    fn malformed_numbers_still_fail() {
+        assert!(serde_json::from_str::<GuiConfig>(r#"{"localPort": 70000}"#).is_err());
+        assert!(serde_json::from_str::<GuiConfig>(r#"{"localPort": "abc"}"#).is_err());
+        assert!(serde_json::from_str::<GuiConfig>(r#"{"configs": [{"server_port": -1}]}"#).is_err());
+    }
+
+    #[test]
+    fn zero_or_conflicting_pac_port_is_healed() {
+        let mut cfg: GuiConfig = serde_json::from_str(r#"{"localPort": 8090, "pacPort": 0}"#).unwrap();
+        cfg.process();
+        assert_eq!(cfg.localPort, 8090);
+        assert_eq!(cfg.pacPort, 8091);
+
+        let mut cfg: GuiConfig = serde_json::from_str(r#"{"pacPort": 1080}"#).unwrap();
+        cfg.process();
+        assert_eq!(cfg.pacPort, 8090);
+    }
+
+    /// 无法解析的配置先留底，避免之后的保存把用户原有服务器列表覆盖掉。
+    #[test]
+    fn unreadable_config_is_backed_up() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join(CONFIG_FILE), "{ not json").unwrap();
+        let cfg = GuiConfig::load(dir.path());
+        assert_eq!(cfg.configs.len(), 1);
+        assert!(dir.path().join(CONFIG_FILE).exists());
+        assert!(dir.path().join(format!("{CONFIG_FILE}.bak")).exists());
+    }
+}

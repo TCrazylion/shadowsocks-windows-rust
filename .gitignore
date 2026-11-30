@@ -1,0 +1,11 @@
+/target
+
+# 本机专属的 cargo 设置（例如绕开系统代理），不随仓库分发
+/.cargo/config.toml
+
+# 便携式运行时文件（随 exe 目录，不入库）
+gui-config.json
+gui-config.json.bak
+pac.txt
+user-rule.txt
+ss_win_temp/

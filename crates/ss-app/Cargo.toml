@@ -1,0 +1,43 @@
+[package]
+name = "ss-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Shadowsocks Windows client (Rust rewrite) — GPUI GUI + system tray"
+
+[[bin]]
+name = "ss-rust"
+path = "src/main.rs"
+
+[dependencies]
+ss-core = { path = "../ss-core" }
+
+gpui-kit = "0.11"
+tray-icon = "0.27"
+image = "0.25"
+raw-window-handle = "0.6"
+
+tokio.workspace = true
+futures.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+tracing.workspace = true
+anyhow.workspace = true
+
+winreg.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    # WNDCLASSW / RegisterClassW 含 GDI 画刷字段，被这个 feature 门控
+    "Win32_Graphics_Gdi",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Threading",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[dev-dependencies]
+# 无头 UI 测试：在不可见的测试窗口里渲染真实组件
+gpui-kit = { version = "0.11", features = ["test-support"] }
+tempfile = "3"
