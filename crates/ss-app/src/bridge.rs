@@ -5,11 +5,12 @@
 //!   并 poke 托盘
 //! - [`AppModel`]：全局 GPUI Entity，持有最新配置与窗口句柄
 
+use std::cell::Cell;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::OnceLock;
 
 use gpui_kit::component::notification::Notification;
-use gpui_kit::component::{TitleBar, WindowExt};
+use gpui_kit::component::{TitleBar, WindowExt, v_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 use rust_i18n::t;
@@ -31,6 +32,9 @@ pub enum UiCommand {
     ImportFromClipboard,
     /// 把当前 PAC URL 复制到剪贴板
     CopyPacUrl,
+    /// 编辑在线 PAC 地址；`enable_after`：保存成功后顺带切换到在线 PAC
+    /// （对应 C# 选"在线 PAC"而地址为空时先弹输入框）
+    EditOnlinePacUrl { enable_after: bool },
 }
 
 static UI_TX: OnceLock<mpsc::UnboundedSender<UiCommand>> = OnceLock::new();
@@ -168,6 +172,9 @@ pub fn init(cx: &mut App, app: AppHandle, startup_error: Option<ss_core::control
                 }
                 UiCommand::ImportFromClipboard => import_from_clipboard(cx),
                 UiCommand::CopyPacUrl => copy_pac_url(cx),
+                UiCommand::EditOnlinePacUrl { enable_after } => {
+                    edit_online_pac_url(cx, enable_after)
+                }
             });
         }
     })
@@ -398,6 +405,110 @@ fn copy_pac_url(cx: &mut App) {
             window.push_notification(Notification::info(t!("dialog.pac_url_copied").to_string()), cx)
         });
     }
+}
+
+/// 在线 PAC 地址输入框的控件 id（无头测试用）。
+pub const PAC_URL_INPUT_ID: &str = "pac-url-input";
+
+/// "编辑在线 PAC 网址"（对应 C# `UpdateOnlinePACURLItem_Click` 的 InputBox）。
+/// 地址不合法时对话框保持打开并提示；保存后若 `enable_after` 则切换到在线 PAC。
+fn edit_online_pac_url(cx: &mut App, enable_after: bool) {
+    let model = model();
+    let existing = model
+        .read(cx)
+        .handle(WindowKind::Config)
+        .or_else(|| model.read(cx).handle(WindowKind::Log));
+    let Some(handle) = existing.or_else(|| open_config_window(cx)) else {
+        return;
+    };
+    let app = model.read(cx).app.clone();
+    edit_online_pac_url_in(handle, cx, &app, enable_after);
+}
+
+/// [`edit_online_pac_url`] 的主体，窗口与控制器由调用方给出（无头测试直接调它）。
+pub(crate) fn edit_online_pac_url_in(
+    handle: AnyWindowHandle,
+    cx: &mut App,
+    app: &AppHandle,
+    enable_after: bool,
+) {
+    let app = app.clone();
+    let current = app.snapshot().pacUrl;
+    let _ = handle.update(cx, |_, window, cx| {
+        prompt(
+            window,
+            cx,
+            PAC_URL_INPUT_ID,
+            t!("dialog.pac_url_title"),
+            t!("dialog.pac_url_hint"),
+            &current,
+            move |value, _, _| {
+                match ss_core::pac::validate_pac_url(value) {
+                    Ok(url) => {
+                        app.send(Command::SetPacUrl(url));
+                        if enable_after {
+                            app.send(Command::SetUseOnlinePac(true));
+                        }
+                        Ok(())
+                    }
+                    Err(_) => Err(t!("dialog.pac_url_invalid").to_string().into()),
+                }
+            },
+        );
+    });
+}
+
+/// 带一个输入框的对话框（对应 C# 的 `Interaction.InputBox`）。
+/// `on_submit` 返回 `Err` 时对话框保持打开并提示原因；回车即确认（输入框把回车传播给对话框）。
+fn prompt(
+    window: &mut Window,
+    cx: &mut App,
+    input_id: &'static str,
+    title: impl Into<SharedString>,
+    hint: impl Into<SharedString>,
+    initial: &str,
+    on_submit: impl Fn(&str, &mut Window, &mut App) -> Result<(), SharedString> + 'static,
+) {
+    use gpui_kit::component::input::{Input, InputState};
+
+    // 输入框是持久实体，必须在打开对话框之前创建（builder 可能被多次调用）
+    let input = cx.new(|cx| {
+        InputState::new(window, cx)
+            .default_value(initial.to_string())
+            .clean_on_escape()
+    });
+    let field = input.clone();
+    let initial_focus = Cell::new(true);
+    let title = title.into();
+    let hint = hint.into();
+    // builder 是 Fn，可能被多次调用：回调只能按引用捕获
+    let on_submit = std::rc::Rc::new(on_submit);
+    window.open_alert_dialog(cx, move |alert, window, cx| {
+        if initial_focus.replace(false) {
+            input.focus_handle(cx).focus(window, cx);
+        }
+        let value = field.read(cx).value().to_string();
+        let on_submit = on_submit.clone();
+        alert
+            .confirm()
+            .title(title.clone())
+            .description(
+                v_flex()
+                    .gap_2()
+                    .child(hint.clone())
+                    .child(Input::new(&field).id(input_id).w_full()),
+            )
+            .ok_text(t!("dialog.ok"))
+            .cancel_text(t!("dialog.cancel"))
+            .width(gpui_kit::px(420.))
+            .on_ok(move |_, window, cx| match on_submit(&value, window, cx) {
+                Ok(()) => true,
+                Err(message) => {
+                    window.push_notification(Notification::error(message.to_string()), cx);
+                    false
+                }
+            })
+    });
 }
 
 // ---------------------------------------------------------------------------

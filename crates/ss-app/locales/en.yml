@@ -12,6 +12,9 @@ tray.servers: Servers
 tray.edit_servers: Edit Servers...
 tray.import_clipboard: Import URL from Clipboard...
 tray.pac_menu: PAC
+tray.local_pac: Local PAC
+tray.online_pac: Online PAC
+tray.edit_online_pac_url: Edit Online PAC URL...
 tray.copy_local_pac_url: Copy Local PAC URL
 tray.secure_local_pac: Secure Local PAC
 tray.edit_local_pac_file: Edit Local PAC File...
@@ -79,6 +82,9 @@ dialog.imported_legacy_suffix: ", %{count} of them from legacy ss:// links (supp
 dialog.clipboard_empty: There is no text in the clipboard
 dialog.pac_url_copied: PAC URL copied
 dialog.no_pac_url: Not in PAC mode; there is no PAC URL to copy
+dialog.pac_url_title: Edit Online PAC URL
+dialog.pac_url_hint: Please input the PAC URL (http:// or https://)
+dialog.pac_url_invalid: Not a valid http(s) URL
 
 # ---- 错误（由 ss-core 的结构化错误翻译而来） ----
 error.port_in_use: "Port %{port} already in use"

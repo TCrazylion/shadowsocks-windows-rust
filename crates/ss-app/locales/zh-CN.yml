@@ -12,6 +12,9 @@ tray.servers: 服务器
 tray.edit_servers: 编辑服务器...
 tray.import_clipboard: 从剪贴板导入URL...
 tray.pac_menu: PAC
+tray.local_pac: 使用本地 PAC
+tray.online_pac: 使用在线 PAC
+tray.edit_online_pac_url: 编辑在线 PAC 网址...
 tray.copy_local_pac_url: 复制本地 PAC 网址
 tray.secure_local_pac: 安全本地 PAC
 tray.edit_local_pac_file: 编辑本地 PAC 文件...
@@ -79,6 +82,9 @@ dialog.imported_legacy_suffix: "，其中 %{count} 个来自旧版 ss:// 链接�
 dialog.clipboard_empty: 剪贴板中没有文本
 dialog.pac_url_copied: 已复制 PAC URL
 dialog.no_pac_url: 当前未使用 PAC 模式，没有可复制的 PAC URL
+dialog.pac_url_title: 编辑在线 PAC 网址
+dialog.pac_url_hint: 请输入 PAC 网址（http:// 或 https://）
+dialog.pac_url_invalid: 不是合法的 http(s) 地址
 
 # ---- 错误（由 ss-core 的结构化错误翻译而来） ----
 error.port_in_use: "端口 %{port} 已被占用"

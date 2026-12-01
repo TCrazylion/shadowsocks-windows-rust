@@ -39,6 +39,10 @@ pub enum Command {
     SetShowPluginOutput(bool),
     /// 安全本地 PAC（PAC URL 带 secret）开关
     SetSecureLocalPac(bool),
+    /// 本地 / 在线 PAC 二选一（对应 C# `UseOnlinePAC`）
+    SetUseOnlinePac(bool),
+    /// 保存在线 PAC 地址（对应 C# `SavePACUrl`）；在线 PAC 启用时系统代理随之刷新
+    SetPacUrl(String),
     /// 日志窗口偏好（置顶/换行）持久化，对应 `SaveLogViewerConfig`
     SaveLogViewerConfig(LogViewerConfig),
     /// 配置窗口首次关闭：首次运行引导结束
@@ -296,6 +300,17 @@ impl CoreController {
                 self.reload_or_report().await;
                 self.save_and_publish().await;
             }
+            Command::SetUseOnlinePac(v) => {
+                self.cfg.useOnlinePac = v;
+                // 两个 PAC 的内容都没变，只有系统代理指向的 URL 变了
+                self.apply_system_proxy();
+                self.save_and_publish().await;
+            }
+            Command::SetPacUrl(url) => {
+                self.cfg.pacUrl = url;
+                self.apply_system_proxy();
+                self.save_and_publish().await;
+            }
             Command::SaveLogViewerConfig(log_viewer) => {
                 self.cfg.logViewer = log_viewer;
                 self.save_and_publish().await;
@@ -442,33 +457,24 @@ impl CoreController {
         }
     }
 
-    /// 当前 PAC URL（在线 PAC 优先）。
-    fn current_pac_url(&self) -> String {
-        if self.cfg.useOnlinePac && !self.cfg.pacUrl.is_empty() {
-            return self.cfg.pacUrl.clone();
-        }
-        let content = pac::pac_content(&self.dir);
-        pac::pac_url(&self.cfg, &content, Some(&self.pac_secret))
-    }
-
     /// 对应 `SystemProxy.Update`。
     fn apply_system_proxy(&mut self) {
-        let local_pac_url = self.current_pac_url();
-        let online = if self.cfg.useOnlinePac && !self.cfg.pacUrl.is_empty() {
-            Some(self.cfg.pacUrl.clone())
-        } else {
-            None
-        };
+        let online = self.cfg.online_pac_url();
+        let local_pac_url = pac::pac_url(
+            &self.cfg,
+            &pac::pac_content(&self.dir),
+            Some(&self.pac_secret),
+        );
         let result = self.sysproxy.update(
             self.cfg.enabled,
             self.cfg.global,
             self.cfg.localPort,
-            online.as_deref(),
+            online,
             Some(local_pac_url.as_str()),
         );
         // 实际生效的 PAC URL：全局模式或未启用时系统代理不指向 PAC
         let effective = match (&result, self.cfg.enabled, self.cfg.global) {
-            (Ok(()), true, false) => online.unwrap_or(local_pac_url),
+            (Ok(()), true, false) => online.unwrap_or(local_pac_url.as_str()).to_string(),
             _ => String::new(),
         };
         *self.app.pac_url.write().expect("pac url lock") = effective;
