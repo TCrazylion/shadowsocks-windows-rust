@@ -78,3 +78,33 @@ async fn an_occupied_local_port_is_reported_in_plain_words() {
     );
     quit(&app).await;
 }
+
+/// 下载器靠它决定直连还是经引擎：引擎没起来（未配置 / 失败 / 已退出）都必须是 None。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn engine_port_is_published_only_while_the_engine_runs() {
+    let dir = tempfile::tempdir().unwrap();
+    let local_port = free_port();
+    let configured = GuiConfig {
+        localPort: local_port,
+        pacPort: free_port(),
+        configs: vec![Server {
+            server: "127.0.0.1".into(),
+            password: "secret".into(),
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let (app, startup_error) = start(dir.path(), configured).await;
+    assert!(startup_error.is_none(), "{startup_error:?}");
+    assert_eq!(app.engine_port(), Some(local_port));
+    let fetcher = app.fetcher();
+    assert!(fetcher.proxies_through_engine());
+    quit(&app).await;
+    assert_eq!(app.engine_port(), None);
+    assert!(!app.fetcher().proxies_through_engine());
+
+    // 未配置服务器：引擎不启动
+    let (app, _) = start(dir.path(), GuiConfig::default()).await;
+    assert_eq!(app.engine_port(), None);
+    quit(&app).await;
+}

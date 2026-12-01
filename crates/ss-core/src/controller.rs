@@ -6,12 +6,14 @@
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU16, Ordering};
 use std::sync::{Arc, RwLock};
 
 use tokio::sync::{broadcast, mpsc, watch};
 
 use crate::config::{GuiConfig, LogViewerConfig, Server};
 use crate::logging::LogBuffer;
+use crate::net::Fetcher;
 use crate::pac::{self, PacServer};
 use crate::plugin::{PluginError, PluginManager};
 use crate::ssengine::{EngineStartError, SsEngine};
@@ -89,6 +91,8 @@ pub struct AppHandle {
     state: Arc<RwLock<GuiConfig>>,
     /// 当前 PAC URL，在线 PAC 优先（controller 单写；供"复制 PAC URL"读取）
     pac_url: Arc<RwLock<String>>,
+    /// 引擎（本地 SOCKS5）端口，0 表示没在运行（controller 单写；下载器据此决定直连还是经代理）
+    engine_port: Arc<AtomicU16>,
     pub log_buffer: Arc<LogBuffer>,
 }
 
@@ -109,6 +113,23 @@ impl AppHandle {
 
     pub fn pac_url(&self) -> String {
         self.pac_url.read().expect("pac url lock").clone()
+    }
+
+    /// 引擎的本地端口；`None` 表示引擎没在运行（服务器未配置或启动失败）。
+    pub fn engine_port(&self) -> Option<u16> {
+        match self.engine_port.load(Ordering::Acquire) {
+            0 => None,
+            port => Some(port),
+        }
+    }
+
+    /// 按当前配置与引擎状态构造下载器：引擎在运行就经它访问，否则直连。
+    pub fn fetcher(&self) -> Fetcher {
+        Fetcher::new(&self.snapshot(), self.engine_port())
+    }
+
+    fn set_engine_port(&self, port: Option<u16>) {
+        self.engine_port.store(port.unwrap_or(0), Ordering::Release);
     }
 }
 
@@ -154,6 +175,7 @@ impl CoreController {
             events: event_tx,
             state: Arc::new(RwLock::new(cfg.clone())),
             pac_url: Arc::new(RwLock::new(String::new())),
+            engine_port: Arc::new(AtomicU16::new(0)),
             log_buffer,
         };
 
@@ -333,6 +355,7 @@ impl CoreController {
             e.stop().await;
         }
         self.engine = None;
+        self.app.set_engine_port(None);
         self.plugins.stop_all();
         if let Some(p) = self.pac.as_mut() {
             p.stop().await;
@@ -397,7 +420,10 @@ impl CoreController {
         // 4. 引擎
         if !unconfigured {
             match SsEngine::start(&self.cfg, endpoint).await {
-                Ok(engine) => self.engine = Some(engine),
+                Ok(engine) => {
+                    self.engine = Some(engine);
+                    self.app.set_engine_port(Some(self.cfg.localPort));
+                }
                 Err(e) => {
                     tracing::error!("failed to start local server: {e}");
                     errors.push(AppError::Engine(e));
@@ -479,6 +505,7 @@ impl CoreController {
             e.stop().await;
         }
         self.engine = None;
+        self.app.set_engine_port(None);
         self.plugins.stop_all();
         if let Some(p) = self.pac.as_mut() {
             p.stop().await;

@@ -9,10 +9,12 @@
 //! - [`controller`] ← Controller/ShadowsocksController.cs
 //! - [`startup`]    ← Controller/System/AutoStartup.cs + Program.cs 单实例互斥
 //! - [`logging`]    ← NLog 相关（改为 tracing）
+//! - [`net`]        ← ShadowsocksController.GetHttpClient()（订阅 / 更新检查共用的下载器）
 
 pub mod config;
 pub mod controller;
 pub mod logging;
+pub mod net;
 pub mod pac;
 pub mod plugin;
 pub mod ssengine;

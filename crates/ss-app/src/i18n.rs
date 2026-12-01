@@ -15,6 +15,7 @@ use rust_i18n::t;
 
 use ss_core::config::Server;
 use ss_core::controller::AppError;
+use ss_core::net::FetchError;
 use ss_core::plugin::PluginError;
 use ss_core::ssengine::EngineStartError;
 
@@ -181,6 +182,36 @@ pub fn error_message_in(error: &AppError, locale: &str) -> String {
     }
 }
 
+/// 把下载器（订阅、更新检查）的错误翻译成当前语言。
+/// 第一个调用方是 SIP008 订阅（PLAN-M2 的 WP4），在此之前暂未使用。
+#[allow(dead_code)]
+pub fn fetch_error_message(error: &FetchError) -> String {
+    fetch_error_message_in(error, &rust_i18n::locale())
+}
+
+/// 同 [`fetch_error_message`]，显式指定语言（测试用）。
+pub fn fetch_error_message_in(error: &FetchError, locale: &str) -> String {
+    match error {
+        FetchError::InvalidUrl(url, _) => {
+            t!("error.fetch_invalid_url", locale = locale, url = url).to_string()
+        }
+        FetchError::Status(status) => {
+            t!("error.fetch_status", locale = locale, status = status).to_string()
+        }
+        FetchError::Timeout => t!("error.fetch_timeout", locale = locale).to_string(),
+        FetchError::TooLarge { limit } => {
+            t!("error.fetch_too_large", locale = locale, limit = limit).to_string()
+        }
+        FetchError::Connect(message) => {
+            t!("error.fetch_connect", locale = locale, message = message).to_string()
+        }
+        FetchError::TooManyRedirects => t!("error.fetch_redirects", locale = locale).to_string(),
+        FetchError::Other(message) => {
+            t!("error.fetch_other", locale = locale, message = message).to_string()
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // 服务器显示名
 // ---------------------------------------------------------------------------
@@ -326,6 +357,28 @@ mod tests {
             error_message_in(&multiple, "zh-CN"),
             "端口 1080 已被占用\n保存配置失败: disk full"
         );
+    }
+
+    #[test]
+    fn fetch_errors_are_translated_per_language() {
+        let cases = [
+            FetchError::InvalidUrl("ftp://x".into(), "only http and https are allowed"),
+            FetchError::Status(503),
+            FetchError::Timeout,
+            FetchError::TooLarge { limit: 1024 },
+            FetchError::Connect("refused".into()),
+            FetchError::TooManyRedirects,
+            FetchError::Other("boom".into()),
+        ];
+        let en: Vec<String> = cases.iter().map(|e| fetch_error_message_in(e, "en")).collect();
+        let zh: Vec<String> = cases.iter().map(|e| fetch_error_message_in(e, "zh-CN")).collect();
+        for ((a, b), case) in en.iter().zip(zh.iter()).zip(&cases) {
+            assert_ne!(a, b, "untranslated: {a}");
+            assert!(!a.contains("%{") && !b.contains("%{"), "unreplaced placeholder in {case:?}");
+        }
+        assert_eq!(en[0], "Invalid URL: ftp://x");
+        assert_eq!(zh[1], "服务器返回 HTTP 503");
+        assert_eq!(en[3], "The response exceeds the 1024-byte limit");
     }
 
     /// 文案表自检：两种语言的键集合必须一致，占位符也必须一致。

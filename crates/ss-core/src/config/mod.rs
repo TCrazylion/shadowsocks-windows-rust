@@ -258,6 +258,17 @@ impl GuiConfig {
         self.current_server().cloned().unwrap_or_default()
     }
 
+    /// 对应 C# 的 `config.userAgentString`：`userAgent` 里的 `$version` 换成配置里的
+    /// `version`（如 `ShadowsocksWindows/0.2.0.0`）。`userAgent` 为空时用默认模板。
+    pub fn user_agent_string(&self) -> String {
+        let template = if self.userAgent.trim().is_empty() {
+            "ShadowsocksWindows/$version"
+        } else {
+            &self.userAgent
+        };
+        template.replace("$version", &self.version)
+    }
+
     /// 对应 `Configuration.Load()`：读取配置文件，失败则返回默认配置。
     /// 无论哪个分支，返回前都会经过 [`GuiConfig::process`]（C# 中由调用方紧跟调用）。
     ///
@@ -604,6 +615,18 @@ mod tests {
         let reloaded = GuiConfig::load(dir.path());
         assert_eq!(reloaded.version, crate::CONFIG_VERSION);
         assert!(!reloaded.version.contains('/'));
+    }
+
+    /// User-Agent 与 C# 一致：`$version` 换成配置里的四段版本号。
+    #[test]
+    fn user_agent_substitutes_the_config_version() {
+        let mut cfg = GuiConfig::default();
+        cfg.process();
+        assert_eq!(cfg.user_agent_string(), format!("ShadowsocksWindows/{}", crate::CONFIG_VERSION));
+        cfg.userAgent = "MyClient/$version (fork)".into();
+        assert_eq!(cfg.user_agent_string(), format!("MyClient/{} (fork)", crate::CONFIG_VERSION));
+        cfg.userAgent = "   ".into();
+        assert_eq!(cfg.user_agent_string(), format!("ShadowsocksWindows/{}", crate::CONFIG_VERSION));
     }
 
     /// 无法解析的配置先留底，避免之后的保存把用户原有服务器列表覆盖掉。

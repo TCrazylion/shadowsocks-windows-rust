@@ -32,6 +32,18 @@ single-instance = "0.3"
 md-5.workspace = true
 getrandom = "0.3"
 
+# HTTP 客户端（订阅、更新检查）。只开 rustls-no-provider：crypto provider 显式指定为
+# 与引擎相同的 aws-lc-rs；默认 feature 会带上 ring，与 aws-lc-rs 并存时 rustls 的默认
+# provider 解析会 panic。根证书用 ureq 内置的 Mozilla 集合。
+ureq = { version = "3.5", default-features = false, features = [
+    "rustls-no-provider",
+    "rustls-webpki-roots",
+    "socks-proxy",
+    "gzip",
+] }
+# 仅为取得 aws-lc-rs 的 CryptoProvider（版本与引擎 tokio-rustls 所用的同一条依赖）
+rustls = "0.23"
+
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.59", features = [
     "Win32_Foundation",
