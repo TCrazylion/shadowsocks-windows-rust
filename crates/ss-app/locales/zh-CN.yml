@@ -99,3 +99,12 @@ error.blank_password: 密码不能为空
 error.port_out_of_range: 端口超出范围
 error.port_8123: 端口不能为 8123
 error.timeout_too_large: "超时无效，不应超过 %{max}"
+
+# ---- 下载（订阅、更新检查）----
+error.fetch_invalid_url: "地址无效: %{url}"
+error.fetch_status: "服务器返回 HTTP %{status}"
+error.fetch_timeout: 请求超时
+error.fetch_too_large: "响应超过 %{limit} 字节的上限"
+error.fetch_connect: "连接失败: %{message}"
+error.fetch_redirects: 重定向次数过多
+error.fetch_other: "下载失败: %{message}"

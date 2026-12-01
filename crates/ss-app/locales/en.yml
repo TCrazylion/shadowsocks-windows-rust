@@ -99,3 +99,12 @@ error.blank_password: Password can not be blank
 error.port_out_of_range: Port out of range
 error.port_8123: Port can't be 8123
 error.timeout_too_large: "Timeout is invalid, it should not exceed %{max}"
+
+# ---- 下载（订阅、更新检查）----
+error.fetch_invalid_url: "Invalid URL: %{url}"
+error.fetch_status: "Server returned HTTP %{status}"
+error.fetch_timeout: The request timed out
+error.fetch_too_large: "The response exceeds the %{limit}-byte limit"
+error.fetch_connect: "Could not connect: %{message}"
+error.fetch_redirects: Too many redirects
+error.fetch_other: "Download failed: %{message}"
