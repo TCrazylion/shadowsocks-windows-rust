@@ -15,9 +15,11 @@ use rust_i18n::t;
 
 use ss_core::config::Server;
 use ss_core::controller::AppError;
+use ss_core::controller::OnlineConfigError;
 use ss_core::net::FetchError;
 use ss_core::plugin::PluginError;
 use ss_core::ssengine::EngineStartError;
+use ss_core::subscription::ParseError;
 
 /// 内置语言。
 pub const LOCALES: &[&str] = &["en", "zh-CN"];
@@ -182,14 +184,7 @@ pub fn error_message_in(error: &AppError, locale: &str) -> String {
     }
 }
 
-/// 把下载器（订阅、更新检查）的错误翻译成当前语言。
-/// 第一个调用方是 SIP008 订阅（PLAN-M2 的 WP4），在此之前暂未使用。
-#[allow(dead_code)]
-pub fn fetch_error_message(error: &FetchError) -> String {
-    fetch_error_message_in(error, &rust_i18n::locale())
-}
-
-/// 同 [`fetch_error_message`]，显式指定语言（测试用）。
+/// 把下载器（订阅、更新检查）的错误翻译成指定语言的文案。
 pub fn fetch_error_message_in(error: &FetchError, locale: &str) -> String {
     match error {
         FetchError::InvalidUrl(url, _) => {
@@ -209,6 +204,20 @@ pub fn fetch_error_message_in(error: &FetchError, locale: &str) -> String {
         FetchError::Other(message) => {
             t!("error.fetch_other", locale = locale, message = message).to_string()
         }
+    }
+}
+
+/// 订阅更新失败的原因（下载或解析），显式指定语言。
+pub fn online_config_error_message(error: &OnlineConfigError, locale: &str) -> String {
+    match error {
+        OnlineConfigError::Fetch(error) => fetch_error_message_in(error, locale),
+        OnlineConfigError::Parse(error) => match error {
+            ParseError::NotJson(_) => t!("error.sub_not_json", locale = locale).to_string(),
+            ParseError::InvalidServer(message) => {
+                t!("error.sub_invalid_server", locale = locale, message = message).to_string()
+            }
+            ParseError::Empty => t!("error.sub_empty", locale = locale).to_string(),
+        },
     }
 }
 
@@ -415,11 +424,11 @@ mod tests {
                 placeholders(zh_value),
                 "placeholders differ for {key}"
             );
-            // 分组前缀
+            // 分组前缀：tray / config / log / dialog / error 是 WP1 定下的，online 是在线配置窗口（WP4）
             let group = key.split('.').next().unwrap_or_default();
             assert!(
-                ["tray", "config", "log", "dialog", "error"].contains(&group),
-                "{key} is not under tray/config/log/dialog/error"
+                ["tray", "config", "log", "dialog", "error", "online"].contains(&group),
+                "{key} is not under tray/config/log/dialog/error/online"
             );
         }
     }

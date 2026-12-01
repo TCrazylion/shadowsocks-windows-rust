@@ -27,6 +27,8 @@ anyhow.workspace = true
 
 # 界面文案（已在依赖图里：gpui-component 依赖它；各 crate 的 t! 后端彼此独立）
 rust-i18n = "4"
+# 订阅到期时间 → 本地日期
+chrono.workspace = true
 
 winreg.workspace = true
 

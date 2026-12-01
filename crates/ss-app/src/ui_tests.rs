@@ -21,7 +21,10 @@ use ss_core::config::GuiConfig;
 use ss_core::controller::{AppHandle, Command, CoreController};
 
 use crate::bridge::AppModel;
-use crate::windows::{config_window::ConfigWindow, log_window::LogWindow};
+use crate::windows::{
+    config_window::ConfigWindow, log_window::LogWindow,
+    online_config_window::OnlineConfigWindow,
+};
 
 /// 让本文件里的 UI 测试串行执行。
 ///
@@ -326,6 +329,7 @@ fn windows_render_in_every_language(cx: &mut TestAppContext) {
         )
         .expect("open log window")
     });
+    let (online, _online_view) = open_online_config_window(cx, &app);
 
     for locale in crate::i18n::LOCALES {
         rust_i18n::set_locale(locale);
@@ -341,6 +345,16 @@ fn windows_render_in_every_language(cx: &mut TestAppContext) {
             window.render_frame(cx);
             let expected = rust_i18n::t!("log.wrap_text", locale = locale).to_string();
             assert_eq!(window.find("log-wrap").label(), Some(expected.as_str()), "locale {locale}");
+        })
+        .unwrap();
+        cx.update_window(online, |_, window, cx| {
+            window.render_frame(cx);
+            let expected = rust_i18n::t!("online.update_all", locale = locale).to_string();
+            assert_eq!(
+                window.find("update-all-sources").label(),
+                Some(expected.as_str()),
+                "locale {locale}"
+            );
         })
         .unwrap();
     }
@@ -417,4 +431,175 @@ fn switching_between_local_and_online_pac_is_persisted(cx: &mut TestAppContext) 
     assert_eq!(app.snapshot().online_pac_url(), None);
     assert!(!GuiConfig::load(dir.path()).useOnlinePac);
     let _ = cx;
+}
+
+// ---------------------------------------------------------------------------
+// 在线配置窗口的纯逻辑（这个模块不能 `use gpui_kit::*`，所以单测放在这里）
+// ---------------------------------------------------------------------------
+
+#[test]
+fn online_config_bytes_and_expiry_are_human_readable() {
+    use crate::windows::online_config_window::{format_bytes, format_expiry};
+
+    assert_eq!(format_bytes(0), "0 B");
+    assert_eq!(format_bytes(1023), "1023 B");
+    assert_eq!(format_bytes(1024), "1.0 KB");
+    assert_eq!(format_bytes(329_898_119), "314.6 MB");
+    assert_eq!(format_bytes(1u64 << 40), "1.0 TB");
+    assert!(format_expiry(1_700_000_000).is_some());
+    assert_eq!(format_expiry(i64::MAX), None, "out of range is not a crash");
+}
+
+#[test]
+fn online_config_source_lines_describe_every_status() {
+    use crate::windows::online_config_window::source_lines;
+    use ss_core::controller::{OnlineConfigError, OnlineSource, SourceStatus};
+    use ss_core::subscription::{ParseError, Usage};
+
+    let url = "https://example.com/sub";
+    let never = OnlineSource {
+        url: url.into(),
+        usage: Usage::default(),
+        status: SourceStatus::NeverUpdated,
+    };
+    let (_, status, traffic) = source_lines(&never, "en");
+    assert_eq!(status, "not updated yet");
+    assert_eq!(traffic, None);
+
+    let ok = OnlineSource {
+        url: url.into(),
+        usage: Usage {
+            bytes_used: Some(1024),
+            bytes_remaining: Some(2 * 1024 * 1024),
+            expiry: Some(1_700_000_000),
+        },
+        status: SourceStatus::Ok { count: 3 },
+    };
+    let (shown_url, status, traffic) = source_lines(&ok, "en");
+    assert_eq!(shown_url, url);
+    assert_eq!(status, "updated 3 server(s)");
+    let traffic = traffic.unwrap();
+    assert!(traffic.starts_with("Used 1.0 KB / 2.0 MB left"), "{traffic}");
+    // 2023-11-14T22:13:20Z：本地日期只可能是 11-14 或 11-15
+    assert!(traffic.ends_with("2023-11-14") || traffic.ends_with("2023-11-15"), "{traffic}");
+
+    let failed = OnlineSource {
+        url: url.into(),
+        usage: Usage::default(),
+        status: SourceStatus::Failed {
+            error: OnlineConfigError::Parse(ParseError::Empty),
+        },
+    };
+    let (_, status, _) = source_lines(&failed, "zh-CN");
+    assert_eq!(status, "更新失败: 响应里没有服务器");
+}
+
+/// 打开真实的"在线配置"窗口（单例逻辑在桥接层，这里直接建窗口实体）。
+fn open_online_config_window(
+    cx: &mut TestAppContext,
+    app: &AppHandle,
+) -> (AnyWindowHandle, Entity<OnlineConfigWindow>) {
+    let app = app.clone();
+    cx.update(|cx| {
+        let model = cx.new(|cx| AppModel::new(app.clone(), cx));
+        gpui_kit::open_window(
+            crate::bridge::online_config_window_options(),
+            cx,
+            |window, cx| {
+                cx.new(|cx| OnlineConfigWindow::new(app.clone(), model, window, cx))
+            },
+        )
+        .expect("open online config window")
+    })
+}
+
+/// "在线配置"窗口：添加来源要过地址校验；加进来的来源立即更新（这里没有 ss 服务端，
+/// 更新会失败并把结果显示在列表里）；明文 http 地址有警告；移除要确认。
+#[gpui_kit::test]
+fn online_config_window_adds_updates_and_removes_sources(cx: &mut TestAppContext) {
+    use ss_core::controller::SourceStatus;
+
+    let _serial = serial();
+    let dir = tempfile::tempdir().unwrap();
+    let (_runtime, app) = start_controller(dir.path());
+    cx.update(gpui_kit::init);
+    let (handle, view) = open_online_config_window(cx, &app);
+
+    // 初始：空列表提示，与来源相关的按钮不可用
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("no-sources").is_some());
+        assert_eq!(window.find("update-all-sources").disabled(), Some(true));
+        assert_eq!(window.find("remove-source").disabled(), Some(true));
+        assert_ne!(window.find("add-source").disabled(), Some(true));
+    })
+    .unwrap();
+
+    // 非法地址：不保存
+    cx.update_window(handle, |_, window, cx| {
+        window.click("online-url", cx);
+        window.input("not a url", cx);
+        window.click("add-source", cx);
+    })
+    .unwrap();
+    assert!(app.snapshot().onlineConfigSource.is_empty());
+
+    // 合法地址：保存并立即更新；更新失败的结果显示在列表里
+    let url = "http://127.0.0.1:1/sub";
+    cx.update_window(handle, |_, window, cx| {
+        window.click("online-url", cx);
+        window.press("ctrl-a", cx);
+        window.input(url, cx);
+        window.click("add-source", cx);
+    })
+    .unwrap();
+    wait_until(|| app.snapshot().onlineConfigSource == vec![url.to_string()]);
+    wait_until(|| {
+        matches!(
+            app.online_sources().first().map(|s| &s.status),
+            Some(SourceStatus::Failed { .. })
+        )
+    });
+    wait_until(|| GuiConfig::load(dir.path()).onlineConfigSource == vec![url.to_string()]);
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find(("source-row", 0usize)).is_some(), "the source is listed");
+        assert!(window.try_find("no-sources").is_none());
+        assert_eq!(window.find("update-all-sources").disabled(), None, "enabled once a source exists");
+        assert_eq!(window.find("online-url").value(), Some(""), "the input is cleared after adding");
+        assert!(view.read(cx).is_selected(url), "the new source becomes the selection");
+    })
+    .unwrap();
+
+    // 明文 http 地址：显示警告
+    cx.update_window(handle, |_, window, cx| {
+        window.click("online-url", cx);
+        window.input("http://example.com/sub", cx);
+    })
+    .unwrap();
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("http-warning").is_some());
+    })
+    .unwrap();
+
+    // 移除：先确认，确定后来源消失
+    cx.update_window(handle, |_, window, cx| {
+        window.click("remove-source", cx);
+    })
+    .unwrap();
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("dialog").is_some(), "removal asks for confirmation");
+        window.within("dialog").click("ok", cx);
+    })
+    .unwrap();
+    wait_until(|| app.snapshot().onlineConfigSource.is_empty());
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find(("source-row", 0usize)).is_none());
+        assert!(window.try_find("no-sources").is_some());
+    })
+    .unwrap();
+    assert!(GuiConfig::load(dir.path()).onlineConfigSource.is_empty());
 }

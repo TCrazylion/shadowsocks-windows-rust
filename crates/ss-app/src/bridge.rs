@@ -18,10 +18,13 @@ use tokio::sync::broadcast::error::RecvError;
 use tokio::sync::mpsc;
 
 use ss_core::config::GuiConfig;
-use ss_core::controller::{AppHandle, Command, Event};
+use ss_core::controller::{AppHandle, Command, Event, OnlineConfigError};
 
 use crate::i18n;
-use crate::windows::{config_window::ConfigWindow, log_window::LogWindow};
+use crate::windows::{
+    config_window::ConfigWindow, log_window::LogWindow,
+    online_config_window::OnlineConfigWindow,
+};
 
 /// 托盘线程发往 GPUI 主线程的命令。
 #[derive(Debug, Clone)]
@@ -35,6 +38,8 @@ pub enum UiCommand {
     /// 编辑在线 PAC 地址；`enable_after`：保存成功后顺带切换到在线 PAC
     /// （对应 C# 选"在线 PAC"而地址为空时先弹输入框）
     EditOnlinePacUrl { enable_after: bool },
+    /// 打开"在线配置"窗口
+    OpenOnlineConfigWindow,
 }
 
 static UI_TX: OnceLock<mpsc::UnboundedSender<UiCommand>> = OnceLock::new();
@@ -57,6 +62,7 @@ pub fn quit_ready() -> bool {
 pub enum WindowKind {
     Config,
     Log,
+    OnlineConfig,
 }
 
 /// 全局应用模型（GPUI Entity）。
@@ -65,6 +71,7 @@ pub struct AppModel {
     pub cfg: GuiConfig,
     pub config_window: Option<AnyWindowHandle>,
     pub log_window: Option<AnyWindowHandle>,
+    pub online_config_window: Option<AnyWindowHandle>,
     /// 监听窗口关闭；Subscription 被 drop 即取消，必须一直持有
     _on_window_closed: Subscription,
 }
@@ -86,6 +93,7 @@ impl AppModel {
             cfg,
             config_window: None,
             log_window: None,
+            online_config_window: None,
             _on_window_closed: on_window_closed,
         }
     }
@@ -94,6 +102,7 @@ impl AppModel {
         match kind {
             WindowKind::Config => self.config_window,
             WindowKind::Log => self.log_window,
+            WindowKind::OnlineConfig => self.online_config_window,
         }
     }
 
@@ -101,6 +110,7 @@ impl AppModel {
         match kind {
             WindowKind::Config => self.config_window = handle,
             WindowKind::Log => self.log_window = handle,
+            WindowKind::OnlineConfig => self.online_config_window = handle,
         }
     }
 
@@ -116,6 +126,9 @@ impl AppModel {
         }
         if is(&self.log_window) {
             self.log_window = None;
+        }
+        if is(&self.online_config_window) {
+            self.online_config_window = None;
         }
     }
 }
@@ -175,6 +188,9 @@ pub fn init(cx: &mut App, app: AppHandle, startup_error: Option<ss_core::control
                 UiCommand::EditOnlinePacUrl { enable_after } => {
                     edit_online_pac_url(cx, enable_after)
                 }
+                UiCommand::OpenOnlineConfigWindow => {
+                    open_online_config_window(cx);
+                }
             });
         }
     })
@@ -228,6 +244,12 @@ async fn handle_event(event: Event, cx: &mut AsyncApp) -> bool {
         Event::ServersImported { count, legacy } => {
             cx.update(|cx| import_result(cx, count, legacy));
         }
+        Event::OnlineConfigUpdated { url: _, result, quiet } => {
+            cx.update(|cx| online_config_updated(cx, result, quiet));
+        }
+        Event::OnlineConfigUpdateAllDone { failed, quiet } => {
+            cx.update(|cx| online_config_update_all_done(cx, failed, quiet));
+        }
         Event::Errored(error) => {
             cx.update(|cx| show_error(cx, i18n::error_message(&error)));
         }
@@ -250,6 +272,17 @@ pub(crate) fn open_config_window(cx: &mut App) -> Option<AnyWindowHandle> {
         WindowKind::Config,
         config_window_options(),
         |app, model, window, cx| cx.new(|cx| ConfigWindow::new(app, model, window, cx)),
+    )
+}
+
+pub(crate) fn open_online_config_window(cx: &mut App) -> Option<AnyWindowHandle> {
+    open_window(
+        cx,
+        WindowKind::OnlineConfig,
+        online_config_window_options(),
+        |app, model, window, cx| {
+            cx.new(|cx| OnlineConfigWindow::new(app, model, window, cx))
+        },
     )
 }
 
@@ -339,6 +372,59 @@ fn show_error(cx: &mut App, message: impl Into<SharedString>) {
         let _ = handle.update(cx, |_, window, cx| {
             show_dialog(window, cx, t!("dialog.error_title"), message)
         });
+    }
+}
+
+/// 单个订阅来源更新结束：刷新"在线配置"窗口；`quiet`（自动更新 / 全部更新里的逐条）只刷新不提示。
+fn online_config_updated(cx: &mut App, result: Result<usize, OnlineConfigError>, quiet: bool) {
+    refresh_online_config_window(cx);
+    if quiet {
+        return;
+    }
+    let note = match result {
+        Ok(_) => Notification::info(t!("online.update_success").to_string()),
+        Err(error) => Notification::error(format!(
+            "{}",
+            t!(
+                "online.update_failure",
+                message = i18n::online_config_error_message(&error, &rust_i18n::locale())
+            )
+        )),
+    };
+    notify_online_config_window(cx, note);
+}
+
+/// 全部来源更新结束（对应 C# 的 sip008UpdateAllSuccess / sip008UpdateAllFailure）；
+/// 启动后的自动更新是 quiet 的，只记日志。
+fn online_config_update_all_done(cx: &mut App, failed: Vec<String>, quiet: bool) {
+    refresh_online_config_window(cx);
+    if quiet {
+        return;
+    }
+    let note = if failed.is_empty() {
+        Notification::info(t!("online.update_all_success").to_string())
+    } else {
+        Notification::error(t!("online.update_all_failure", urls = failed.join("\n")).to_string())
+    };
+    notify_online_config_window(cx, note);
+}
+
+/// 让"在线配置"窗口重新渲染（来源状态变了）。
+fn refresh_online_config_window(cx: &mut App) {
+    if let Some(handle) = model().read(cx).handle(WindowKind::OnlineConfig) {
+        let _ = handle.update(cx, |_, window, _| window.refresh());
+    }
+}
+
+/// 提示优先显示在"在线配置"窗口里；它没开着就退回配置窗口（用户从托盘点"更新"时可能如此）。
+fn notify_online_config_window(cx: &mut App, note: Notification) {
+    let model = model();
+    let handle = model
+        .read(cx)
+        .handle(WindowKind::OnlineConfig)
+        .or_else(|| model.read(cx).handle(WindowKind::Config));
+    if let Some(handle) = handle {
+        let _ = handle.update(cx, |_, window, cx| window.push_notification(note, cx));
     }
 }
 
@@ -540,6 +626,21 @@ pub fn config_window_options() -> WindowOptions {
         window_min_size: Some(size(px(760.), px(520.))),
         titlebar: Some(TitlebarOptions {
             title: Some(t!("config.title").to_string().into()),
+            ..TitleBar::title_bar_options()
+        }),
+        ..TitleBar::window_options()
+    }
+}
+
+pub fn online_config_window_options() -> WindowOptions {
+    WindowOptions {
+        window_bounds: Some(WindowBounds::Windowed(Bounds {
+            origin: point(px(420.), px(220.)),
+            size: size(px(560.), px(440.)),
+        })),
+        window_min_size: Some(size(px(480.), px(360.))),
+        titlebar: Some(TitlebarOptions {
+            title: Some(t!("online.title").to_string().into()),
             ..TitleBar::title_bar_options()
         }),
         ..TitleBar::window_options()
