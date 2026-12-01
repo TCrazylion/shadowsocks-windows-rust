@@ -18,7 +18,7 @@ use gpui_kit::test::TestWindowExt;
 use gpui_kit::{AnyWindowHandle, Entity, TestAppContext};
 
 use ss_core::config::GuiConfig;
-use ss_core::controller::{AppHandle, CoreController};
+use ss_core::controller::{AppHandle, Command, CoreController};
 
 use crate::bridge::AppModel;
 use crate::windows::{config_window::ConfigWindow, log_window::LogWindow};
@@ -346,4 +346,75 @@ fn windows_render_in_every_language(cx: &mut TestAppContext) {
     }
     // 还原为默认语言
     rust_i18n::set_locale("en");
+}
+
+/// "编辑在线 PAC 网址"：地址不合法时对话框保持打开、什么也不保存；合法时经控制器保存，
+/// 并按需切换到在线 PAC（对应 C# 选"在线 PAC"而地址为空时先弹输入框）。
+#[gpui_kit::test]
+fn online_pac_url_prompt_validates_then_saves(cx: &mut TestAppContext) {
+    let _serial = serial();
+    let dir = tempfile::tempdir().unwrap();
+    let (_runtime, app) = start_controller(dir.path());
+    cx.update(gpui_kit::init);
+    let (handle, _view) = open_config_window(cx, &app);
+    cx.update(|cx| crate::bridge::edit_online_pac_url_in(handle, cx, &app, true));
+
+    // 不合法的地址：对话框还在，配置没动
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("dialog").is_some(), "the prompt opens");
+        window.within("dialog").click("pac-url-input", cx);
+        window.input("ftp://bad", cx);
+        window.within("dialog").click("ok", cx);
+    })
+    .unwrap();
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("dialog").is_some(), "an invalid URL keeps the prompt open");
+    })
+    .unwrap();
+    assert!(app.snapshot().pacUrl.is_empty());
+    assert!(!app.snapshot().useOnlinePac);
+
+    // 改成合法地址：对话框关闭，地址落盘并切到在线 PAC；系统代理保持未启用
+    cx.update_window(handle, |_, window, cx| {
+        window.within("dialog").click("pac-url-input", cx);
+        window.press("ctrl-a", cx);
+        window.input("https://example.com/pac", cx);
+        window.within("dialog").click("ok", cx);
+    })
+    .unwrap();
+    wait_until(|| app.snapshot().useOnlinePac);
+    assert_eq!(app.snapshot().pacUrl, "https://example.com/pac");
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("dialog").is_none(), "a valid URL closes the prompt");
+    })
+    .unwrap();
+    wait_until(|| GuiConfig::load(dir.path()).useOnlinePac);
+    let saved = GuiConfig::load(dir.path());
+    assert_eq!(saved.pacUrl, "https://example.com/pac");
+    assert!(!saved.enabled, "the system proxy stays off in tests");
+}
+
+/// 托盘"本地 / 在线 PAC"开关经控制器保存；在线 PAC 只在开关打开且地址非空时生效。
+#[gpui_kit::test]
+fn switching_between_local_and_online_pac_is_persisted(cx: &mut TestAppContext) {
+    let _serial = serial();
+    let dir = tempfile::tempdir().unwrap();
+    let (_runtime, app) = start_controller(dir.path());
+    app.send(Command::SetPacUrl("https://example.com/pac".into()));
+    wait_until(|| app.snapshot().pacUrl == "https://example.com/pac");
+    assert_eq!(app.snapshot().online_pac_url(), None, "local PAC until switched");
+
+    app.send(Command::SetUseOnlinePac(true));
+    wait_until(|| app.snapshot().useOnlinePac);
+    assert_eq!(app.snapshot().online_pac_url(), Some("https://example.com/pac"));
+    assert!(GuiConfig::load(dir.path()).useOnlinePac);
+
+    app.send(Command::SetUseOnlinePac(false));
+    wait_until(|| !app.snapshot().useOnlinePac);
+    assert_eq!(app.snapshot().online_pac_url(), None);
+    assert!(!GuiConfig::load(dir.path()).useOnlinePac);
+    let _ = cx;
 }

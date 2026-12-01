@@ -258,6 +258,16 @@ impl GuiConfig {
         self.current_server().cloned().unwrap_or_default()
     }
 
+    /// 启用在线 PAC 且填了地址时返回它：在线 PAC 优先于本地 PAC 服务
+    /// （对应 C# `SystemProxy.Update` 里 `config.useOnlinePac ? config.pacUrl : null`）。
+    pub fn online_pac_url(&self) -> Option<&str> {
+        if self.useOnlinePac && !self.pacUrl.is_empty() {
+            Some(self.pacUrl.as_str())
+        } else {
+            None
+        }
+    }
+
     /// 对应 C# 的 `config.userAgentString`：`userAgent` 里的 `$version` 换成配置里的
     /// `version`（如 `ShadowsocksWindows/0.2.0.0`）。`userAgent` 为空时用默认模板。
     pub fn user_agent_string(&self) -> String {
@@ -615,6 +625,28 @@ mod tests {
         let reloaded = GuiConfig::load(dir.path());
         assert_eq!(reloaded.version, crate::CONFIG_VERSION);
         assert!(!reloaded.version.contains('/'));
+    }
+
+    /// 在线 PAC 只在开关打开且地址非空时生效，否则回到本地 PAC。
+    #[test]
+    fn online_pac_takes_precedence_only_when_configured() {
+        let cfg = GuiConfig {
+            pacUrl: "https://example.com/pac".into(),
+            ..Default::default()
+        };
+        assert_eq!(cfg.online_pac_url(), None, "switch off: local PAC");
+        let cfg = GuiConfig {
+            pacUrl: "https://example.com/pac".into(),
+            useOnlinePac: true,
+            ..Default::default()
+        };
+        assert_eq!(cfg.online_pac_url(), Some("https://example.com/pac"));
+        let cfg = GuiConfig {
+            pacUrl: String::new(),
+            useOnlinePac: true,
+            ..Default::default()
+        };
+        assert_eq!(cfg.online_pac_url(), None, "no URL: local PAC");
     }
 
     /// User-Agent 与 C# 一致：`$version` 换成配置里的四段版本号。

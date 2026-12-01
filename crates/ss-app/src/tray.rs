@@ -59,10 +59,13 @@ const ID_PROXY_GLOBAL: &str = "proxy_global";
 const ID_EDIT_SERVERS: &str = "edit_servers";
 const ID_IMPORT_CLIPBOARD: &str = "import_clipboard";
 const ID_MORE_SERVERS: &str = "more_servers";
+const ID_PAC_LOCAL: &str = "pac_local";
+const ID_PAC_ONLINE: &str = "pac_online";
 const ID_COPY_PAC_URL: &str = "copy_pac_url";
 const ID_SECURE_PAC: &str = "secure_pac";
 const ID_EDIT_PAC_FILE: &str = "edit_pac_file";
 const ID_EDIT_USER_RULE: &str = "edit_user_rule";
+const ID_EDIT_ONLINE_PAC: &str = "edit_online_pac";
 const ID_SHARE_LAN: &str = "share_lan";
 const ID_AUTO_START: &str = "auto_start";
 const ID_SHOW_LOGS: &str = "show_logs";
@@ -219,6 +222,9 @@ struct TrayMenuHandles {
     proxy_pac: CheckMenuItem,
     proxy_global: CheckMenuItem,
     servers: Submenu,
+    pac_local: CheckMenuItem,
+    pac_online: CheckMenuItem,
+    edit_online_pac: MenuItem,
     secure_pac: CheckMenuItem,
     share_lan: CheckMenuItem,
     auto_start: CheckMenuItem,
@@ -253,6 +259,9 @@ struct TrayState {
     app: AppHandle,
     tray: TrayIcon,
     menu: TrayMenuHandles,
+    /// PAC 子菜单里随"本地 / 在线"切换可用状态的条目
+    edit_pac_file: MenuItem,
+    edit_user_rule: MenuItem,
     /// 服务器子菜单里不随配置变化的条目（重建子菜单时一并装回）
     edit_servers: MenuItem,
     import_clipboard: MenuItem,
@@ -338,8 +347,13 @@ fn run_tray(app: AppHandle) {
     let import_clipboard =
         MenuItem::with_id(ID_IMPORT_CLIPBOARD, t!("tray.import_clipboard"), true, None);
 
-    // ---- PAC ----
-    let copy_pac_url = MenuItem::with_id(ID_COPY_PAC_URL, t!("tray.copy_local_pac_url"), true, None);
+    // ---- PAC（顺序同 C#：本地 / 在线二选一，然后是各自相关的操作）----
+    let pac_local = CheckMenuItem::with_id(ID_PAC_LOCAL, t!("tray.local_pac"), true, !cfg.useOnlinePac, None);
+    let pac_online =
+        CheckMenuItem::with_id(ID_PAC_ONLINE, t!("tray.online_pac"), true, cfg.useOnlinePac, None);
+    let edit_pac_file = MenuItem::with_id(ID_EDIT_PAC_FILE, t!("tray.edit_local_pac_file"), true, None);
+    let edit_user_rule =
+        MenuItem::with_id(ID_EDIT_USER_RULE, t!("tray.edit_user_rule_file"), true, None);
     let secure_pac = CheckMenuItem::with_id(
         ID_SECURE_PAC,
         t!("tray.secure_local_pac"),
@@ -347,16 +361,18 @@ fn run_tray(app: AppHandle) {
         cfg.secureLocalPac,
         None,
     );
-    let edit_pac_file = MenuItem::with_id(ID_EDIT_PAC_FILE, t!("tray.edit_local_pac_file"), true, None);
-    let edit_user_rule =
-        MenuItem::with_id(ID_EDIT_USER_RULE, t!("tray.edit_user_rule_file"), true, None);
+    let copy_pac_url = MenuItem::with_id(ID_COPY_PAC_URL, t!("tray.copy_local_pac_url"), true, None);
+    let edit_online_pac =
+        MenuItem::with_id(ID_EDIT_ONLINE_PAC, t!("tray.edit_online_pac_url"), true, None);
     let pac_menu = Submenu::with_id("pac", t!("tray.pac_menu"), true);
-    let _ = pac_menu.append(&copy_pac_url);
-    let _ = pac_menu.append(&PredefinedMenuItem::separator());
-    let _ = pac_menu.append(&secure_pac);
+    let _ = pac_menu.append(&pac_local);
+    let _ = pac_menu.append(&pac_online);
     let _ = pac_menu.append(&PredefinedMenuItem::separator());
     let _ = pac_menu.append(&edit_pac_file);
     let _ = pac_menu.append(&edit_user_rule);
+    let _ = pac_menu.append(&secure_pac);
+    let _ = pac_menu.append(&copy_pac_url);
+    let _ = pac_menu.append(&edit_online_pac);
 
     // ---- 其余开关 ----
     let share_lan = CheckMenuItem::with_id(
@@ -415,12 +431,17 @@ fn run_tray(app: AppHandle) {
             proxy_pac,
             proxy_global,
             servers,
+            pac_local,
+            pac_online,
+            edit_online_pac,
             secure_pac,
             share_lan,
             auto_start,
             verbose_log,
             plugin_output,
         },
+        edit_pac_file,
+        edit_user_rule,
         edit_servers,
         import_clipboard,
         icons,
@@ -508,6 +529,14 @@ fn refresh(state: &SharedTray) {
     menu.proxy_disable.set_checked(!cfg.enabled);
     menu.proxy_pac.set_checked(cfg.enabled && !cfg.global);
     menu.proxy_global.set_checked(cfg.enabled && cfg.global);
+    // 本地 / 在线 PAC 二选一；用哪一个，就只有与它相关的操作可用（对应 C# UpdatePACItemsEnabledStatus）
+    menu.pac_local.set_checked(!cfg.useOnlinePac);
+    menu.pac_online.set_checked(cfg.useOnlinePac);
+    let local_only = !cfg.useOnlinePac;
+    tray.edit_pac_file.set_enabled(local_only);
+    tray.edit_user_rule.set_enabled(local_only);
+    menu.secure_pac.set_enabled(local_only);
+    menu.edit_online_pac.set_enabled(cfg.useOnlinePac);
     menu.secure_pac.set_checked(cfg.secureLocalPac);
     menu.share_lan.set_checked(cfg.shareOverLan);
     menu.verbose_log.set_checked(cfg.isVerboseLogging);
@@ -547,6 +576,24 @@ fn handle_menu_event(state: &SharedTray, id: &str) {
             crate::bridge::send(UiCommand::OpenConfigWindow);
         }
         ID_IMPORT_CLIPBOARD => crate::bridge::send(UiCommand::ImportFromClipboard),
+        // 对应 LocalPACItem_Click / OnlinePACItem_Click：切到在线 PAC 时地址为空就先弹输入框
+        ID_PAC_LOCAL => {
+            if app.snapshot().useOnlinePac {
+                app.send(Command::SetUseOnlinePac(false));
+            }
+        }
+        ID_PAC_ONLINE => {
+            if !app.snapshot().useOnlinePac {
+                if app.snapshot().pacUrl.is_empty() {
+                    crate::bridge::send(UiCommand::EditOnlinePacUrl { enable_after: true });
+                } else {
+                    app.send(Command::SetUseOnlinePac(true));
+                }
+            }
+        }
+        ID_EDIT_ONLINE_PAC => {
+            crate::bridge::send(UiCommand::EditOnlinePacUrl { enable_after: false });
+        }
         ID_COPY_PAC_URL => crate::bridge::send(UiCommand::CopyPacUrl),
         ID_SECURE_PAC => {
             let secure = !app.snapshot().secureLocalPac;
