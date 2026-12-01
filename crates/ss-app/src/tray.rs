@@ -16,12 +16,14 @@ use std::sync::atomic::{AtomicIsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 
+use rust_i18n::t;
 use ss_core::config::GuiConfig;
 use ss_core::controller::{AppHandle, Command};
 use tray_icon::menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem, Submenu};
 use tray_icon::{MouseButton, TrayIcon, TrayIconBuilder, TrayIconEvent};
 
 use crate::bridge::UiCommand;
+use crate::i18n::server_label;
 
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -274,15 +276,15 @@ fn icon_for(cfg: &GuiConfig, icons: &Icons) -> tray_icon::Icon {
 fn tooltip_text(cfg: &GuiConfig) -> String {
     let status = if !cfg.enabled {
         // 这条反馈很重要：用户需要知道 Shadowsocks 正在运行
-        format!("运行中: 端口 {}", cfg.localPort)
+        t!("tray.tooltip_running", port = cfg.localPort).to_string()
     } else if cfg.global {
-        "系统代理已开启: 全局".to_string()
+        t!("tray.tooltip_global").to_string()
     } else {
-        "系统代理已开启: PAC".to_string()
+        t!("tray.tooltip_pac").to_string()
     };
     let server = cfg
         .current_server()
-        .map(|server| server.display_name())
+        .map(server_label)
         .unwrap_or_default();
     format!("Shadowsocks {}\n{status}\n{server}", ss_core::APP_VERSION)
 }
@@ -311,34 +313,44 @@ fn run_tray(app: AppHandle) {
     let exe = std::env::current_exe().unwrap_or_default();
 
     // ---- 系统代理 ----
-    let proxy_disable = CheckMenuItem::with_id(ID_PROXY_DISABLE, "禁用", true, !cfg.enabled, None);
-    let proxy_pac =
-        CheckMenuItem::with_id(ID_PROXY_PAC, "PAC 模式", true, cfg.enabled && !cfg.global, None);
-    let proxy_global =
-        CheckMenuItem::with_id(ID_PROXY_GLOBAL, "全局模式", true, cfg.enabled && cfg.global, None);
-    let proxy_menu = Submenu::with_id("proxy", "系统代理", true);
+    let proxy_disable = CheckMenuItem::with_id(ID_PROXY_DISABLE, t!("tray.disable"), true, !cfg.enabled, None);
+    let proxy_pac = CheckMenuItem::with_id(
+        ID_PROXY_PAC,
+        t!("tray.pac"),
+        true,
+        cfg.enabled && !cfg.global,
+        None,
+    );
+    let proxy_global = CheckMenuItem::with_id(
+        ID_PROXY_GLOBAL,
+        t!("tray.global"),
+        true,
+        cfg.enabled && cfg.global,
+        None,
+    );
+    let proxy_menu = Submenu::with_id("proxy", t!("tray.system_proxy"), true);
     let _ = proxy_menu.append_items(&[&proxy_disable, &proxy_pac, &proxy_global]);
 
     // ---- 服务器（一层：服务器条目 / 编辑服务器 / 从剪贴板导入）----
-    let servers = Submenu::with_id("servers", "服务器", true);
+    let servers = Submenu::with_id("servers", t!("tray.servers"), true);
     let servers_top = servers.clone();
-    let edit_servers = MenuItem::with_id(ID_EDIT_SERVERS, "编辑服务器...", true, None);
+    let edit_servers = MenuItem::with_id(ID_EDIT_SERVERS, t!("tray.edit_servers"), true, None);
     let import_clipboard =
-        MenuItem::with_id(ID_IMPORT_CLIPBOARD, "从剪贴板导入链接...", true, None);
+        MenuItem::with_id(ID_IMPORT_CLIPBOARD, t!("tray.import_clipboard"), true, None);
 
     // ---- PAC ----
-    let copy_pac_url = MenuItem::with_id(ID_COPY_PAC_URL, "复制本地 PAC URL", true, None);
+    let copy_pac_url = MenuItem::with_id(ID_COPY_PAC_URL, t!("tray.copy_local_pac_url"), true, None);
     let secure_pac = CheckMenuItem::with_id(
         ID_SECURE_PAC,
-        "安全本地 PAC",
+        t!("tray.secure_local_pac"),
         true,
         cfg.secureLocalPac,
         None,
     );
-    let edit_pac_file = MenuItem::with_id(ID_EDIT_PAC_FILE, "编辑本地 PAC 文件...", true, None);
+    let edit_pac_file = MenuItem::with_id(ID_EDIT_PAC_FILE, t!("tray.edit_local_pac_file"), true, None);
     let edit_user_rule =
-        MenuItem::with_id(ID_EDIT_USER_RULE, "编辑用户规则文件...", true, None);
-    let pac_menu = Submenu::with_id("pac", "PAC", true);
+        MenuItem::with_id(ID_EDIT_USER_RULE, t!("tray.edit_user_rule_file"), true, None);
+    let pac_menu = Submenu::with_id("pac", t!("tray.pac_menu"), true);
     let _ = pac_menu.append(&copy_pac_url);
     let _ = pac_menu.append(&PredefinedMenuItem::separator());
     let _ = pac_menu.append(&secure_pac);
@@ -349,29 +361,29 @@ fn run_tray(app: AppHandle) {
     // ---- 其余开关 ----
     let share_lan = CheckMenuItem::with_id(
         ID_SHARE_LAN,
-        "允许其他设备连入",
+        t!("tray.allow_lan"),
         true,
         cfg.shareOverLan,
         None,
     );
     let auto_start = CheckMenuItem::with_id(
         ID_AUTO_START,
-        "开机自启",
+        t!("tray.auto_start"),
         true,
         ss_core::startup::is_auto_start(&exe),
         None,
     );
-    let show_logs = MenuItem::with_id(ID_SHOW_LOGS, "显示日志...", true, None);
+    let show_logs = MenuItem::with_id(ID_SHOW_LOGS, t!("tray.show_logs"), true, None);
     let verbose_log =
-        CheckMenuItem::with_id(ID_VERBOSE_LOG, "详细日志", true, cfg.isVerboseLogging, None);
+        CheckMenuItem::with_id(ID_VERBOSE_LOG, t!("tray.verbose_logging"), true, cfg.isVerboseLogging, None);
     let plugin_output = CheckMenuItem::with_id(
         ID_PLUGIN_OUTPUT,
-        "显示插件输出",
+        t!("tray.show_plugin_output"),
         true,
         cfg.showPluginOutput,
         None,
     );
-    let quit_item = MenuItem::with_id(ID_QUIT, "退出", true, None);
+    let quit_item = MenuItem::with_id(ID_QUIT, t!("tray.quit"), true, None);
 
     let menu = Menu::new();
     let _ = menu.append(&proxy_menu);
@@ -458,7 +470,7 @@ fn rebuild_servers_menu(tray: &TrayState, cfg: &GuiConfig) {
         let marker = if index == current { "● " } else { "" };
         let item = MenuItem::with_id(
             format!("{ID_SERVER_PREFIX}{index}"),
-            format!("{marker}{}", server.display_name()),
+            format!("{marker}{}", server_label(server)),
             true,
             None,
         );
@@ -469,7 +481,11 @@ fn rebuild_servers_menu(tray: &TrayState, cfg: &GuiConfig) {
         let _ = menu.append(&PredefinedMenuItem::separator());
         let _ = menu.append(&MenuItem::with_id(
             ID_MORE_SERVERS,
-            format!("...超过 {MAX_SERVER_ITEMS} 个（共 {} 个）", cfg.configs.len()),
+            t!(
+                "tray.more_servers",
+                max = MAX_SERVER_ITEMS,
+                total = cfg.configs.len()
+            ),
             true,
             None,
         ));

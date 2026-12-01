@@ -7792,6 +7792,8 @@ dependencies = [
  "gpui-kit",
  "image",
  "raw-window-handle",
+ "rust-i18n",
+ "rust-i18n-support",
  "serde",
  "serde_json",
  "ss-core",

@@ -20,8 +20,10 @@ use gpui_kit::component::{
 };
 use gpui_kit::prelude::*;
 use gpui_kit::*;
+use rust_i18n::t;
 
 use crate::bridge::AppModel;
+use crate::i18n::server_label;
 use ss_core::config::{
     self, ConfigError, GuiConfig, Server, MAX_SERVER_TIMEOUT_SEC, SERVER_DEFAULT_METHOD,
 };
@@ -38,13 +40,14 @@ enum FormError {
 }
 
 impl FormError {
-    fn message(self) -> &'static str {
+    fn message(self) -> String {
         match self {
-            FormError::InvalidAddress => "非法服务器地址",
-            FormError::InvalidPort => "非法端口格式",
-            FormError::InvalidTimeout => "非法超时格式",
-            FormError::BlankPassword => "密码不能为空",
+            FormError::InvalidAddress => t!("error.invalid_address"),
+            FormError::InvalidPort => t!("error.invalid_port"),
+            FormError::InvalidTimeout => t!("error.invalid_timeout"),
+            FormError::BlankPassword => t!("error.blank_password"),
         }
+        .to_string()
     }
 }
 
@@ -338,10 +341,12 @@ impl ConfigWindow {
         config::check_port(server.server_port)
             .and_then(|()| config::check_timeout(server.timeout, MAX_SERVER_TIMEOUT_SEC))
             .map_err(|error| match error {
-                ConfigError::PortOutOfRange => "端口超出范围".to_string(),
-                ConfigError::InvalidTimeout(max) => format!("超时无效，不应超过 {max}"),
-                ConfigError::BlankPassword => "密码不能为空".to_string(),
-                ConfigError::BlankServer => "服务器 IP 不能为空".to_string(),
+                ConfigError::PortOutOfRange => t!("error.port_out_of_range").to_string(),
+                ConfigError::InvalidTimeout(max) => {
+                    t!("error.timeout_too_large", max = max).to_string()
+                }
+                ConfigError::BlankPassword => t!("error.blank_password").to_string(),
+                ConfigError::BlankServer => t!("error.invalid_address").to_string(),
                 other => other.to_string(),
             })
     }
@@ -429,23 +434,18 @@ impl ConfigWindow {
             }
             // C#：离开一台未配置的"新服务器"时询问是否丢弃
             Err(_) if form.server.trim().is_empty() && self.cfg.configs.len() > 1 => {
-                self.confirm(
-                    "是否丢弃未配置的服务器",
-                    Pending::DiscardUnconfigured { target },
-                    window,
-                    cx,
-                );
+                self.confirm(t!("config.discard_unconfigured"), Pending::DiscardUnconfigured { target }, window, cx);
             }
             // C#：有修改但无法自动保存时询问是否丢弃修改
             Err(error) if self.dirty => {
                 self.confirm(
-                    format!("{}，无法自动保存，是否丢弃修改", error.message()),
+                    t!("config.cannot_autosave", reason = error.message()),
                     Pending::DiscardEdits { target },
                     window,
                     cx,
                 );
             }
-            Err(error) => self.alert("操作失败", error.message(), window, cx),
+            Err(error) => self.alert(t!("config.operation_failed"), error.message(), window, cx),
         }
     }
 
@@ -499,7 +499,7 @@ impl ConfigWindow {
         match self.commit_selected(window, cx) {
             Ok(()) => true,
             Err(error) => {
-                self.alert("操作失败", error.message(), window, cx);
+                self.alert(t!("config.operation_failed"), error.message(), window, cx);
                 false
             }
         }
@@ -516,20 +516,25 @@ impl ConfigWindow {
             return false;
         }
         if let Err(message) = self.validate_for_save() {
-            self.alert("操作失败", message, window, cx);
+            self.alert(t!("config.operation_failed"), message, window, cx);
             return false;
         }
         let port_text = self.local_port.read(cx).value().to_string();
         let Ok(port) = port_text.trim().parse::<u16>() else {
-            self.alert("操作失败", "非法端口格式", window, cx);
+            self.alert(
+                t!("config.operation_failed"),
+                t!("error.invalid_port"),
+                window,
+                cx,
+            );
             return false;
         };
         if let Err(error) = config::check_local_port(port) {
             let message = match error {
-                ConfigError::ReservedPort => "端口不能为 8123",
-                _ => "端口超出范围",
+                ConfigError::ReservedPort => t!("error.port_8123").to_string(),
+                _ => t!("error.port_out_of_range").to_string(),
             };
-            self.alert("操作失败", message, window, cx);
+            self.alert(t!("config.operation_failed"), message, window, cx);
             return false;
         }
 
@@ -558,14 +563,18 @@ impl ConfigWindow {
 
     fn alert(
         &mut self,
-        title: &'static str,
+        title: impl Into<SharedString>,
         message: impl Into<SharedString>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let title = title.into();
         let message: SharedString = message.into();
         window.open_alert_dialog(cx, move |alert, _, _| {
-            alert.title(title).description(message.clone()).ok_text("确定")
+            alert
+                .title(title.clone())
+                .description(message.clone())
+                .ok_text(t!("dialog.ok"))
         });
     }
 
@@ -582,10 +591,10 @@ impl ConfigWindow {
             let weak = weak.clone();
             alert
                 .confirm()
-                .title("Shadowsocks")
+                .title(t!("dialog.app_name"))
                 .description(message.clone())
-                .ok_text("确定")
-                .cancel_text("取消")
+                .ok_text(t!("dialog.ok"))
+                .cancel_text(t!("dialog.cancel"))
                 .on_ok(move |_, window, cx| {
                     weak.update(cx, |this, cx| this.resolve(pending, window, cx))
                         .is_ok()
@@ -653,7 +662,7 @@ impl ConfigWindow {
                                         this.try_switch(index, window, cx)
                                     }))
                                     .child(
-                                        Label::new(server.display_name())
+                                        Label::new(server_label(server))
                                             .id(("server-label", index))
                                             .text_color(if selected {
                                                 theme.list_highlight_foreground
@@ -670,7 +679,7 @@ impl ConfigWindow {
                     .gap_2()
                     .child(
                         Button::new("add-server")
-                            .label("添加")
+                            .label(t!("config.add").to_string())
                             .small()
                             .flex_1()
                             .on_click(cx.listener(|this, _, window, cx| {
@@ -679,7 +688,7 @@ impl ConfigWindow {
                     )
                     .child(
                         Button::new("delete-server")
-                            .label("删除")
+                            .label(t!("config.delete").to_string())
                             .small()
                             .disabled(count == 0)
                             .flex_1()
@@ -693,7 +702,7 @@ impl ConfigWindow {
                     .gap_2()
                     .child(
                         Button::new("duplicate-server")
-                            .label("复制")
+                            .label(t!("config.duplicate").to_string())
                             .small()
                             .flex_1()
                             .on_click(cx.listener(|this, _, window, cx| {
@@ -702,7 +711,7 @@ impl ConfigWindow {
                     )
                     .child(
                         Button::new("move-up")
-                            .label("上移")
+                            .label(t!("config.move_up").to_string())
                             .small()
                             .flex_1()
                             .disabled(self.selected == 0)
@@ -712,7 +721,7 @@ impl ConfigWindow {
                     )
                     .child(
                         Button::new("move-down")
-                            .label("下移")
+                            .label(t!("config.move_down").to_string())
                             .small()
                             .flex_1()
                             .disabled(self.selected + 1 >= count)
@@ -740,21 +749,21 @@ impl ConfigWindow {
                 div()
                     .text_base()
                     .font_weight(FontWeight::SEMIBOLD)
-                    .child("服务器"),
+                    .child(t!("config.server")),
             )
             .child(
                 Form::vertical()
                     .label_width(px(88.))
                     .children(vec![
-                        Field::new().label("服务器地址").child(Input::new(&self.server).id("input-server").w_full()),
-                        Field::new().label("服务器端口").child(Input::new(&self.port).id("input-port").w_full()),
-                        Field::new().label("密码").child(
+                        Field::new().label(t!("config.server_address").to_string()).child(Input::new(&self.server).id("input-server").w_full()),
+                        Field::new().label(t!("config.server_port").to_string()).child(Input::new(&self.port).id("input-port").w_full()),
+                        Field::new().label(t!("config.password").to_string()).child(
                             v_flex()
                                 .gap_1()
                                 .child(Input::new(&self.password).id("input-password").w_full())
                                 .child(
                                     Checkbox::new("show-password")
-                                        .label("显示密码")
+                                        .label(t!("config.show_password").to_string())
                                         .checked(self.show_password)
                                         .on_change(cx.listener(
                                             |this, checked: &bool, window, cx| {
@@ -767,15 +776,15 @@ impl ConfigWindow {
                                         )),
                                 ),
                         ),
-                        Field::new().label("加密").child(Select::new(&self.method).id("select-method").w_full()),
-                        Field::new().label("插件程序").child(Input::new(&self.plugin).id("input-plugin").w_full()),
-                        Field::new().label("插件选项").child(
+                        Field::new().label(t!("config.encryption").to_string()).child(Select::new(&self.method).id("select-method").w_full()),
+                        Field::new().label(t!("config.plugin_program").to_string()).child(Input::new(&self.plugin).id("input-plugin").w_full()),
+                        Field::new().label(t!("config.plugin_options").to_string()).child(
                             v_flex()
                                 .gap_1()
                                 .child(Input::new(&self.plugin_opts).id("input-plugin-opts").w_full())
                                 .child(
                                     Checkbox::new("need-plugin-args")
-                                        .label("需要命令行参数")
+                                        .label(t!("config.need_plugin_args").to_string())
                                         .checked(self.plugin_args_visible)
                                         .on_change(cx.listener(|this, checked: &bool, _, cx| {
                                             this.plugin_args_visible = *checked;
@@ -784,12 +793,12 @@ impl ConfigWindow {
                                 ),
                         ),
                         Field::new()
-                            .label("插件参数")
+                            .label(t!("config.plugin_args").to_string())
                             .visible(self.plugin_args_visible)
                             .child(Input::new(&self.plugin_args).id("input-plugin-args").w_full()),
-                        Field::new().label("备注").child(Input::new(&self.remarks).id("input-remarks").w_full()),
-                        Field::new().label("超时(秒)").child(Input::new(&self.timeout).id("input-timeout").w_full()),
-                        Field::new().label("分组").child(
+                        Field::new().label(t!("config.remarks").to_string()).child(Input::new(&self.remarks).id("input-remarks").w_full()),
+                        Field::new().label(t!("config.timeout").to_string()).child(Input::new(&self.timeout).id("input-timeout").w_full()),
+                        Field::new().label(t!("config.group").to_string()).child(
                             div()
                                 .py(px(6.))
                                 .text_color(theme.muted_foreground)
@@ -808,11 +817,11 @@ impl ConfigWindow {
             .py_3()
             .border_t_1()
             .border_color(theme.border)
-            .child(Label::new("代理端口"))
+            .child(Label::new(t!("config.proxy_port")))
             .child(Input::new(&self.local_port).id("input-local-port").w(px(120.)))
             .child(
                 Checkbox::new("portable-mode")
-                    .label("便携模式")
+                    .label(t!("config.portable_mode").to_string())
                     .checked(self.portable_mode)
                     .on_change(cx.listener(|this, checked: &bool, _, cx| {
                         this.portable_mode = *checked;
@@ -821,7 +830,7 @@ impl ConfigWindow {
             )
             .child(
                 Checkbox::new("share-lan")
-                    .label("允许其他设备连入")
+                    .label(t!("config.allow_lan").to_string())
                     .checked(self.share_lan)
                     .on_change(cx.listener(|this, checked: &bool, _, cx| {
                         this.share_lan = *checked;
@@ -831,18 +840,18 @@ impl ConfigWindow {
             .child(div().flex_1())
             .child(
                 Button::new("ok")
-                    .label("确定")
+                    .label(t!("dialog.ok").to_string())
                     .primary()
                     .on_click(cx.listener(|this, _, window, cx| this.on_ok(window, cx))),
             )
             .child(
                 Button::new("cancel")
-                    .label("取消")
+                    .label(t!("dialog.cancel").to_string())
                     .on_click(|_, window, _| window.remove_window()),
             )
             .child(
                 Button::new("apply")
-                    .label("应用")
+                    .label(t!("dialog.apply").to_string())
                     .disabled(!self.dirty)
                     .on_click(cx.listener(|this, _, window, cx| {
                         this.apply_config(window, cx);
@@ -872,7 +881,7 @@ impl Render for ConfigWindow {
                 TitleBar::new().child(
                     div()
                         .font_weight(FontWeight::SEMIBOLD)
-                        .child("编辑服务器"),
+                        .child(t!("config.title")),
                 ),
             )
             .when(self.first_run, |this| {
@@ -883,7 +892,7 @@ impl Render for ConfigWindow {
                         .py_2()
                         .bg(theme.info)
                         .text_color(theme.info_foreground)
-                        .child("首次运行：填好服务器后点\"确定\"，然后在任务栏托盘图标的右键菜单里打开系统代理。"),
+                        .child(t!("config.first_run_hint")),
                 )
             })
             .child(

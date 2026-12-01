@@ -38,17 +38,18 @@ pub fn is_supported_method(method: &str) -> bool {
 }
 
 /// 引擎启动失败原因（对应 C# `Reload()` catch 块里对 SocketException 的翻译）。
-#[derive(Debug, thiserror::Error)]
+/// 文案由界面层按语言生成；这里的 Display 只用于日志，保持英文。
+#[derive(Debug, Clone, thiserror::Error)]
 pub enum EngineStartError {
-    #[error("服务器地址为空")]
+    #[error("server address is empty")]
     EmptyServer,
-    #[error("端口 {0} 已被占用")]
+    #[error("port {0} already in use")]
     PortInUse(u16),
-    #[error("端口 {0} 被系统保留")]
+    #[error("port {0} is reserved by system")]
     PortReserved(u16),
-    #[error("不支持的加密方法 \"{method}\"")]
+    #[error("unsupported encryption method {method:?}")]
     UnsupportedMethod { method: String },
-    #[error("本地服务启动失败: {0}")]
+    #[error("local server failed to start: {0}")]
     Other(String),
 }
 
@@ -181,7 +182,7 @@ pub fn build_config(
         }
     })?;
     let mut sc = ServerConfig::new(addr, server.password.clone(), method)
-        .map_err(|e| EngineStartError::Other(format!("服务器配置无效: {e}")))?;
+        .map_err(|e| EngineStartError::Other(format!("invalid server config: {e}")))?;
     // 到服务器的 TCP 握手超时（对应 C# Server.timeout）
     sc.set_timeout(Duration::from_secs(server.timeout.max(1) as u64));
     config.server.push(ServerInstanceConfig::with_server_config(sc));

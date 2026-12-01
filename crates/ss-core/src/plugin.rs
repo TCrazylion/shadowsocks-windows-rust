@@ -82,6 +82,20 @@ mod win {
 #[cfg(windows)]
 use win::Job;
 
+/// 插件启动失败原因。文案由界面层按语言生成；这里的 Display 只用于日志。
+/// `message` 是系统错误（`io::Error`）的文本，随系统语言本地化。
+#[derive(Debug, Clone, thiserror::Error)]
+pub enum PluginError {
+    #[error("server address is empty")]
+    EmptyServerAddress,
+    #[error("cannot find the plugin program file {plugin:?}")]
+    NotFound { plugin: String },
+    #[error("failed to start plugin {plugin:?}: {message}")]
+    Spawn { plugin: String, message: String },
+    #[error("failed to query plugin {plugin:?}: {message}")]
+    Running { plugin: String, message: String },
+}
+
 /// 运行中的插件实例。
 struct RunningPlugin {
     identifier: String,
@@ -119,18 +133,26 @@ impl PluginManager {
         &mut self,
         server: &Server,
         show_plugin_output: bool,
-    ) -> io::Result<Option<SocketAddr>> {
+    ) -> Result<Option<SocketAddr>, PluginError> {
         if server.plugin.trim().is_empty() {
             return Ok(None);
         }
-        if server.server.trim().is_empty() || server.server_port == 0 {
-            return Err(io::Error::other("server address is empty"));
+        if server.is_unconfigured() || server.server_port == 0 {
+            return Err(PluginError::EmptyServerAddress);
         }
 
         let identifier = server.identifier();
         // 已在运行且进程未退出：直接复用（配置变化由 controller reload 时 stop_all 处理）
         if let Some(rp) = self.running.get_mut(&identifier) {
-            if rp.child.try_wait()?.is_none() {
+            let running = rp
+                .child
+                .try_wait()
+                .map_err(|e| PluginError::Running {
+                    plugin: server.plugin.clone(),
+                    message: e.to_string(),
+                })?
+                .is_none();
+            if running {
                 return Ok(Some(rp.local_endpoint));
             }
         }
@@ -147,8 +169,11 @@ impl PluginManager {
         Ok(Some(endpoint))
     }
 
-    fn spawn(&mut self, server: &Server, show_plugin_output: bool) -> io::Result<SocketAddr> {
-        let local_port = free_tcp_port()?;
+    fn spawn(&mut self, server: &Server, show_plugin_output: bool) -> Result<SocketAddr, PluginError> {
+        let local_port = free_tcp_port().map_err(|e| PluginError::Spawn {
+            plugin: server.plugin.clone(),
+            message: e.to_string(),
+        })?;
         let local_endpoint = SocketAddr::from((Ipv4Addr::LOCALHOST, local_port));
 
         let mut env: HashMap<String, String> = HashMap::new();
@@ -195,16 +220,15 @@ impl PluginManager {
         let child = match cmd.spawn() {
             Ok(c) => c,
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                return Err(io::Error::other(format!(
-                    "cannot find the plugin program file: \"{}\"",
-                    server.plugin
-                )));
+                return Err(PluginError::NotFound {
+                    plugin: server.plugin.clone(),
+                });
             }
             Err(e) => {
-                return Err(io::Error::other(format!(
-                    "failed to start plugin \"{}\": {e}",
-                    server.plugin
-                )));
+                return Err(PluginError::Spawn {
+                    plugin: server.plugin.clone(),
+                    message: e.to_string(),
+                });
             }
         };
 

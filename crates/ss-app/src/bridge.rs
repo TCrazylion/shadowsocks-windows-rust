@@ -12,12 +12,14 @@ use gpui_kit::component::notification::Notification;
 use gpui_kit::component::{TitleBar, WindowExt};
 use gpui_kit::prelude::*;
 use gpui_kit::*;
+use rust_i18n::t;
 use tokio::sync::broadcast::error::RecvError;
 use tokio::sync::mpsc;
 
 use ss_core::config::GuiConfig;
 use ss_core::controller::{AppHandle, Command, Event};
 
+use crate::i18n;
 use crate::windows::{config_window::ConfigWindow, log_window::LogWindow};
 
 /// 托盘线程发往 GPUI 主线程的命令。
@@ -124,7 +126,7 @@ pub fn model() -> Entity<AppModel> {
 ///
 /// `startup_error`：控制器启动服务时的错误。那时还没有事件订阅者，走事件会丢失，
 /// 由这里补展示。
-pub fn init(cx: &mut App, app: AppHandle, startup_error: Option<String>) {
+pub fn init(cx: &mut App, app: AppHandle, startup_error: Option<ss_core::controller::AppError>) {
     // 组件库的全局状态（主题、输入法、各类注册），必须先于任何 component 的调用
     gpui_kit::init(cx);
     // 托盘应用：关掉所有窗口也不退出，只在托盘菜单"退出"时调用 cx.quit()
@@ -177,7 +179,7 @@ pub fn init(cx: &mut App, app: AppHandle, startup_error: Option<String>) {
         open_config_window(cx);
     }
     if let Some(error) = startup_error {
-        show_error(cx, error);
+        show_error(cx, i18n::error_message(&error));
     }
 
     // 冒烟测试用：先制造一次配置变化（事件 → 托盘刷新），到点后走与托盘"退出"
@@ -219,8 +221,8 @@ async fn handle_event(event: Event, cx: &mut AsyncApp) -> bool {
         Event::ServersImported { count, legacy } => {
             cx.update(|cx| import_result(cx, count, legacy));
         }
-        Event::Errored(message) => {
-            cx.update(|cx| show_error(cx, message));
+        Event::Errored(error) => {
+            cx.update(|cx| show_error(cx, i18n::error_message(&error)));
         }
         Event::QuitReady => {
             QUIT_READY.store(true, Ordering::SeqCst);
@@ -293,12 +295,16 @@ fn open_window<V: Render>(
 fn show_dialog(
     window: &mut Window,
     cx: &mut App,
-    title: &'static str,
+    title: impl Into<SharedString>,
     message: impl Into<SharedString>,
 ) {
+    let title = title.into();
     let message: SharedString = message.into();
     window.open_alert_dialog(cx, move |alert, _, _| {
-        alert.title(title).description(message.clone()).ok_text("确定")
+        alert
+            .title(title.clone())
+            .description(message.clone())
+            .ok_text(t!("dialog.ok"))
     });
 }
 
@@ -307,7 +313,7 @@ pub(crate) fn needs_setup_window(cfg: &GuiConfig) -> bool {
     cfg.firstRun
         || cfg
             .current_server()
-            .is_none_or(|server| server.server.trim().is_empty())
+            .is_none_or(|server| server.is_unconfigured())
 }
 
 /// 需要用户处理的错误：有窗口开着就在其中提示，否则打开配置窗口。
@@ -324,7 +330,7 @@ fn show_error(cx: &mut App, message: impl Into<SharedString>) {
     if let Some(handle) = handle {
         let message = message.into();
         let _ = handle.update(cx, |_, window, cx| {
-            show_dialog(window, cx, "Shadowsocks 错误", message)
+            show_dialog(window, cx, t!("dialog.error_title"), message)
         });
     }
 }
@@ -337,14 +343,17 @@ fn import_result(cx: &mut App, count: usize, legacy: usize) {
     };
     let _ = handle.update(cx, |_, window, cx| {
         if count == 0 {
-            show_dialog(window, cx, "从剪贴板导入链接", "导入失败，请检查链接是否有效");
+            show_dialog(
+                window,
+                cx,
+                t!("dialog.import_title"),
+                t!("dialog.import_failed"),
+            );
             return;
         }
-        let mut text = format!("已导入 {count} 个服务器");
+        let mut text = t!("dialog.imported", count = count).to_string();
         if legacy > 0 {
-            text.push_str(&format!(
-                "，其中 {legacy} 个来自旧版 ss:// 链接（5.0 起将不再支持，请尽快更新）"
-            ));
+            text.push_str(&t!("dialog.imported_legacy_suffix", count = legacy));
         }
         window.push_notification(Notification::info(text), cx);
     });
@@ -358,7 +367,12 @@ fn import_from_clipboard(cx: &mut App) {
     let Some(text) = text else {
         if let Some(handle) = open_config_window(cx) {
             let _ = handle.update(cx, |_, window, cx| {
-                show_dialog(window, cx, "从剪贴板导入链接", "剪贴板中没有文本")
+                show_dialog(
+                    window,
+                    cx,
+                    t!("dialog.import_title"),
+                    t!("dialog.clipboard_empty"),
+                )
             });
         }
         return;
@@ -370,7 +384,7 @@ fn copy_pac_url(cx: &mut App) {
     let model = model();
     let url = model.read(cx).app.pac_url();
     if url.is_empty() {
-        show_error(cx, "当前未使用 PAC 模式，没有可复制的 PAC URL");
+        show_error(cx, t!("dialog.no_pac_url"));
         return;
     }
     cx.write_to_clipboard(ClipboardItem::new_string(url));
@@ -381,7 +395,7 @@ fn copy_pac_url(cx: &mut App) {
         .or_else(|| model.read(cx).handle(WindowKind::Log));
     if let Some(handle) = open {
         let _ = handle.update(cx, |_, window, cx| {
-            window.push_notification(Notification::info("已复制 PAC URL"), cx)
+            window.push_notification(Notification::info(t!("dialog.pac_url_copied").to_string()), cx)
         });
     }
 }
@@ -414,7 +428,7 @@ pub fn config_window_options() -> WindowOptions {
         })),
         window_min_size: Some(size(px(760.), px(520.))),
         titlebar: Some(TitlebarOptions {
-            title: Some("编辑服务器".into()),
+            title: Some(t!("config.title").to_string().into()),
             ..TitleBar::title_bar_options()
         }),
         ..TitleBar::window_options()
@@ -429,7 +443,7 @@ pub fn log_window_options() -> WindowOptions {
         })),
         window_min_size: Some(size(px(600.), px(360.))),
         titlebar: Some(TitlebarOptions {
-            title: Some("日志查看器".into()),
+            title: Some(t!("log.title").to_string().into()),
             ..TitleBar::title_bar_options()
         }),
         ..TitleBar::window_options()

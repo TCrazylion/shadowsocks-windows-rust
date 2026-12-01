@@ -16,6 +16,7 @@ use gpui_kit::component::scroll::ScrollableElement;
 use gpui_kit::component::{ActiveTheme, Sizable, TitleBar, VirtualListScrollHandle};
 use gpui_kit::prelude::*;
 use gpui_kit::*;
+use rust_i18n::t;
 use tracing::Level;
 
 use ss_core::config::LogViewerConfig;
@@ -250,7 +251,7 @@ impl Render for LogWindow {
                     div()
                         .text_color(theme.foreground)
                         .font_weight(FontWeight::SEMIBOLD)
-                        .child("日志查看器"),
+                        .child(t!("log.title")),
                 ),
             )
             .child(self.render_toolbar(cx))
@@ -272,12 +273,12 @@ impl LogWindow {
             .border_color(theme.border)
             .child(
                 Button::new("clear-logs")
-                    .label("清空日志")
+                    .label(t!("log.clear").to_string())
                     .small()
                     .on_click(cx.listener(|this, _, _, cx| this.clear(cx))),
             )
             .child(
-                Checkbox::new("log-wrap").label("自动换行").checked(self.wrap).on_change(
+                Checkbox::new("log-wrap").label(t!("log.wrap_text").to_string()).checked(self.wrap).on_change(
                     cx.listener(|this, checked: &bool, window, cx| {
                         this.wrap = *checked;
                         this.save_prefs(cx);
@@ -286,7 +287,7 @@ impl LogWindow {
                 ),
             )
             .child(
-                Checkbox::new("log-top-most").label("置顶").checked(self.top_most).on_change(
+                Checkbox::new("log-top-most").label(t!("log.top_most").to_string()).checked(self.top_most).on_change(
                     cx.listener(|this, checked: &bool, window, cx| {
                         this.top_most = *checked;
                         this.apply_top_most(window);
@@ -296,7 +297,7 @@ impl LogWindow {
             )
             .child(
                 Button::new("open-log-location")
-                    .label("在资源管理器中打开")
+                    .label(t!("log.open_location").to_string())
                     .small()
                     .ghost()
                     .on_click(cx.listener(|this, _, _, _| this.open_log_location())),
@@ -306,7 +307,7 @@ impl LogWindow {
                 div()
                     .text_xs()
                     .text_color(theme.muted_foreground)
-                    .child(format!("{} 行", self.lines.len())),
+                    .child(t!("log.line_count", count = self.lines.len())),
             )
     }
 }
