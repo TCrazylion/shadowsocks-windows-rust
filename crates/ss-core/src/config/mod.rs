@@ -200,6 +200,9 @@ pub struct GuiConfig {
     /// 无法插入自定义路径，故 PAC 单独监听。
     #[serde(deserialize_with = "deserialize_u16_lenient")]
     pub pacPort: u16,
+    /// 界面语言（如 `en`、`zh-CN`）。空 = 跟随系统 UI 语言。
+    #[serde(deserialize_with = "deserialize_string_lenient")]
+    pub language: String,
 }
 
 impl Default for GuiConfig {
@@ -241,6 +244,7 @@ impl Default for GuiConfig {
             proxy: ForwardProxyConfig::default(),
             hotkey: HotkeyConfig::default(),
             pacPort: 8090,
+            language: String::new(),
         }
     }
 }

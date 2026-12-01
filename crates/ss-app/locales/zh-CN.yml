@@ -1,0 +1,101 @@
+_version: 1
+
+# 界面文案（简体中文）。以 C# 版 Data/i18n.csv 的 zh-CN 列为准；
+# C# 没有的条目沿用 M1 的文案。
+
+# ---- 托盘菜单与提示 ----
+tray.system_proxy: 系统代理
+tray.disable: 禁用
+tray.pac: PAC 模式
+tray.global: 全局模式
+tray.servers: 服务器
+tray.edit_servers: 编辑服务器...
+tray.import_clipboard: 从剪贴板导入URL...
+tray.pac_menu: PAC
+tray.copy_local_pac_url: 复制本地 PAC 网址
+tray.secure_local_pac: 安全本地 PAC
+tray.edit_local_pac_file: 编辑本地 PAC 文件...
+tray.edit_user_rule_file: 编辑用户规则文件...
+tray.allow_lan: 允许其他设备连入
+tray.auto_start: 开机启动
+tray.show_logs: 显示日志...
+tray.verbose_logging: 详细记录日志
+tray.show_plugin_output: 显示插件输出
+tray.quit: 退出
+tray.more_servers: "...超过 %{max} 个（共 %{total} 个）"
+tray.tooltip_running: "正在运行：端口 %{port}"
+tray.tooltip_global: 系统代理已启用：全局
+tray.tooltip_pac: 系统代理已启用：PAC
+
+# ---- 配置窗口 ----
+config.title: 编辑服务器
+config.first_run_hint: 首次运行：填好服务器后点"确定"，然后在任务栏托盘图标的右键菜单里打开系统代理。
+config.server: 服务器
+config.add: 添加
+config.delete: 删除
+config.duplicate: 复制
+config.move_up: 上移
+config.move_down: 下移
+config.new_server: 未配置的服务器
+config.server_address: 服务器地址
+config.server_port: 服务器端口
+config.password: 密码
+config.show_password: 显示密码
+config.encryption: 加密
+config.plugin_program: 插件程序
+config.plugin_options: 插件选项
+config.need_plugin_args: 需要命令行参数
+config.plugin_args: 插件参数
+config.remarks: 备注
+config.timeout: 超时(秒)
+config.group: 分组
+config.proxy_port: 代理端口
+config.portable_mode: 便携模式
+config.allow_lan: 允许其他设备连入
+config.operation_failed: 操作失败
+config.discard_unconfigured: 是否丢弃未配置的服务器
+config.cannot_autosave: "%{reason}，无法自动保存，是否丢弃修改"
+
+# ---- 日志窗口 ----
+log.title: 日志查看器
+log.clear: 清空日志
+log.wrap_text: 自动换行
+log.top_most: 置顶
+log.open_location: 在资源管理器中打开
+log.line_count: "%{count} 行"
+
+# ---- 对话框 ----
+dialog.app_name: Shadowsocks
+dialog.ok: 确定
+dialog.cancel: 取消
+dialog.apply: 应用
+dialog.error_title: Shadowsocks 错误
+dialog.already_running_title: Shadowsocks 已经在运行
+dialog.already_running_body: "请在通知区域寻找 Shadowsocks 图标。\n如果想要启动多个 Shadowsocks，请把它复制到别的目录。"
+dialog.import_title: 从剪贴板导入链接
+dialog.import_failed: 导入失败，请检查链接是否有效。
+dialog.imported: "已导入 %{count} 个服务器"
+dialog.imported_legacy_suffix: "，其中 %{count} 个来自旧版 ss:// 链接（5.0 起将不再支持，请尽快更新）"
+dialog.clipboard_empty: 剪贴板中没有文本
+dialog.pac_url_copied: 已复制 PAC URL
+dialog.no_pac_url: 当前未使用 PAC 模式，没有可复制的 PAC URL
+
+# ---- 错误（由 ss-core 的结构化错误翻译而来） ----
+error.port_in_use: "端口 %{port} 已被占用"
+error.port_reserved: "端口 %{port} 是系统保留端口"
+error.empty_server: 服务器地址为空
+error.unsupported_method: "不支持的加密方法 \"%{method}\""
+error.engine_other: "本地服务启动失败: %{message}"
+error.pac_start_failed: "PAC 服务启动失败: %{message}"
+error.plugin_start_failed: "插件 \"%{plugin}\" 启动失败: %{message}"
+error.plugin_not_found: "找不到插件程序文件 \"%{plugin}\""
+error.plugin_address_empty: 插件需要先填写服务器地址
+error.sysproxy_failed: "设置系统代理失败: %{message}"
+error.save_failed: "保存配置失败: %{message}"
+error.invalid_address: 非法服务器地址
+error.invalid_port: 非法端口格式
+error.invalid_timeout: 非法超时格式
+error.blank_password: 密码不能为空
+error.port_out_of_range: 端口超出范围
+error.port_8123: 端口不能为 8123
+error.timeout_too_large: "超时无效，不应超过 %{max}"

@@ -76,18 +76,10 @@ impl Default for Server {
 }
 
 impl Server {
-    /// 对应 `Server.ToString()`（i18n 文案由 GUI 层处理）。
-    pub fn display_name(&self) -> String {
-        if self.server.is_empty() {
-            return "未配置的服务器".to_string();
-        }
-        let host = self.formal_host_name();
-        let host_port = format!("{host}:{}", self.server_port);
-        if self.remarks.is_empty() {
-            host_port
-        } else {
-            format!("{} ({host_port})", self.remarks)
-        }
+    /// 对应 C# `Server.ToString()` 的首段判断：地址为空即"尚未配置"。
+    /// 显示名由界面层按语言生成（`ss-app` 的 `server_label`），ss-core 不产生文案。
+    pub fn is_unconfigured(&self) -> bool {
+        self.server.trim().is_empty()
     }
 
     /// 对应 `Server.Identifier()`，作为插件实例 map 的 key。

@@ -14,6 +14,7 @@
 #![windows_subsystem = "windows"]
 
 mod bridge;
+mod i18n;
 mod tray;
 mod windows;
 
@@ -22,11 +23,20 @@ mod ui_tests;
 
 use std::time::Duration;
 
+use rust_i18n::t;
+
 use ss_core::controller::{Command, CoreController, Event};
+
+// 文案表（编译期嵌入本 crate）。
+rust_i18n::i18n!("locales", fallback = "en");
 
 fn main() {
     let dir = ss_core::working_dir();
     let exe = std::env::current_exe().unwrap_or_default();
+
+    // 语言要先于一切用户可见文案确定：托盘菜单、对话框都从它取文案
+    let cfg = ss_core::config::GuiConfig::load(&dir);
+    let language = i18n::init(&cfg.language);
 
     // 单实例：守卫必须存活到进程结束——它一被 drop 互斥就随之释放
     // （此时日志还没初始化，检测失败的提示留到之后再用日志记下）
@@ -35,8 +45,8 @@ fn main() {
         Ok(Some(instance)) => Some(instance),
         Ok(None) => {
             show_message(
-                "Shadowsocks 已经在运行",
-                "请在通知区域寻找 Shadowsocks 图标。\n如果想要启动多个 Shadowsocks，请把它复制到别的目录。",
+                &t!("dialog.already_running_title"),
+                &t!("dialog.already_running_body"),
             );
             return;
         }
@@ -47,9 +57,9 @@ fn main() {
         }
     };
 
-    let cfg = ss_core::config::GuiConfig::load(&dir);
     let log_buffer = ss_core::logging::init(&dir, cfg.isVerboseLogging);
     tracing::info!("{} starting in {}", ss_core::APP_VERSION, dir.display());
+    language.log();
     if let Some(e) = instance_check_error {
         tracing::warn!("single instance check failed: {e}");
     }
@@ -101,8 +111,7 @@ fn show_message(title: &str, text: &str) {
             MB_ICONINFORMATION, MB_OK, MessageBoxW,
         };
         let text: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
-        let title: Vec<u16> = title.encode_utf16().chain(std::iter::once(0)).collect();
-        // SAFETY: 两个缓冲区均以 NUL 结尾且在调用期间存活。
+        let title: Vec<u16> = title.encode_utf16().chain(std::iter::once(0)).collect();        // SAFETY: 两个缓冲区均以 NUL 结尾且在调用期间存活。
         unsafe {
             MessageBoxW(
                 std::ptr::null_mut(),

@@ -13,8 +13,8 @@ use tokio::sync::{broadcast, mpsc, watch};
 use crate::config::{GuiConfig, LogViewerConfig, Server};
 use crate::logging::LogBuffer;
 use crate::pac::{self, PacServer};
-use crate::plugin::PluginManager;
-use crate::ssengine::SsEngine;
+use crate::plugin::{PluginError, PluginManager};
+use crate::ssengine::{EngineStartError, SsEngine};
 use crate::sysproxy::SystemProxyManager;
 
 // ---------------------------------------------------------------------------
@@ -47,6 +47,27 @@ pub enum Command {
     Quit,
 }
 
+/// 需要用户关注的错误（对应 C# controller_Errored 弹窗）。
+///
+/// 结构化：ss-core 不产生用户文案，由界面层按当前语言翻译
+/// （`Display` 只用于日志，保持英文）。
+#[derive(Debug, Clone, thiserror::Error)]
+pub enum AppError {
+    #[error("failed to start the local server: {0}")]
+    Engine(#[from] EngineStartError),
+    #[error("failed to start the PAC server: {0}")]
+    Pac(String),
+    #[error("plugin {plugin:?}: {source}")]
+    Plugin { plugin: String, source: PluginError },
+    #[error("failed to set the system proxy: {0}")]
+    Sysproxy(String),
+    #[error("failed to save the config: {0}")]
+    Save(String),
+    /// 多个服务同时失败（如 reload 时 PAC 与引擎都没起来）
+    #[error("{}", .0.iter().map(ToString::to_string).collect::<Vec<_>>().join("\n"))]
+    Multiple(Vec<AppError>),
+}
+
 #[derive(Debug, Clone)]
 pub enum Event {
     /// 配置发生变化（含启动时的首次推送）
@@ -54,7 +75,7 @@ pub enum Event {
     /// 剪贴板导入结果：新增数，以及其中来自 legacy `ss://` 链接的条数
     ServersImported { count: usize, legacy: usize },
     /// 需要用户关注的错误（对应 C# controller_Errored 弹窗）
-    Errored(String),
+    Errored(AppError),
     /// 一切已停止，可以退出进程
     QuitReady,
 }
@@ -123,7 +144,7 @@ impl CoreController {
         dir: PathBuf,
         cfg: GuiConfig,
         log_buffer: Arc<LogBuffer>,
-    ) -> (AppHandle, Option<String>) {
+    ) -> (AppHandle, Option<AppError>) {
         let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
         let (event_tx, _) = broadcast::channel(64);
         let (_pac_tx, pac_rx) = watch::channel(String::new());
@@ -168,7 +189,7 @@ impl CoreController {
         tokio::spawn(async move {
             controller.run().await;
         });
-        (app, startup_error.map(|e| format!("{e:#}")))
+        (app, startup_error)
     }
 
     async fn run(mut self) {
@@ -288,14 +309,14 @@ impl CoreController {
         true
     }
 
-    fn report_error(&self, error: impl std::fmt::Display) {
-        tracing::error!("{error}");
-        let _ = self.app.events.send(Event::Errored(error.to_string()));
+    fn report_error(&self, error: AppError) {
+        tracing::error!("{error:#}");
+        let _ = self.app.events.send(Event::Errored(error));
     }
 
     async fn reload_or_report(&mut self) {
         if let Err(e) = self.reload_services().await {
-            self.report_error(format!("{e:#}"));
+            self.report_error(e);
         }
     }
 
@@ -306,7 +327,7 @@ impl CoreController {
     /// 对应 `ShadowsocksController.Reload()`：按当前配置重建引擎/PAC/插件。
     ///
     /// 各服务独立启动：任一失败不影响其余服务，错误汇总后返回。
-    async fn reload_services(&mut self) -> anyhow::Result<()> {
+    async fn reload_services(&mut self) -> Result<(), AppError> {
         // 1. 停旧的
         if let Some(e) = self.engine.as_mut() {
             e.stop().await;
@@ -324,7 +345,7 @@ impl CoreController {
             tracing::warn!("failed to create PAC files: {e}");
         }
 
-        let mut errors: Vec<String> = Vec::new();
+        let mut errors: Vec<AppError> = Vec::new();
 
         // 2. PAC 服务（端口/绑定变化后重启；URL 由 content+secret 决定）
         let (pac_tx, pac_rx) = watch::channel(String::new());
@@ -341,7 +362,7 @@ impl CoreController {
             }
             Err(e) => {
                 tracing::error!("failed to start PAC server: {e:#}");
-                errors.push(format!("PAC 服务启动失败: {e:#}"));
+                errors.push(AppError::Pac(format!("{e:#}")));
             }
         }
 
@@ -350,7 +371,7 @@ impl CoreController {
 
         // 尚未配置服务器（首次运行，或用户还没填地址）：这是正常的初始状态而不是错误。
         // 本地代理先不启动，等配置保存后再起；C# 版在此处同样不报错。
-        let unconfigured = current.server.trim().is_empty();
+        let unconfigured = current.is_unconfigured();
         let endpoint: Option<SocketAddr> = if unconfigured {
             tracing::info!(
                 "no server configured yet; the local proxy stays off until one is saved"
@@ -362,9 +383,12 @@ impl CoreController {
                 .ensure_running(&current, self.cfg.showPluginOutput)
             {
                 Ok(endpoint) => endpoint,
-                Err(e) => {
-                    tracing::error!("failed to start plugin \"{}\": {e}", current.plugin);
-                    errors.push(format!("插件 \"{}\" 启动失败: {e}", current.plugin));
+                Err(source) => {
+                    tracing::error!("failed to start plugin {:?}: {source}", current.plugin);
+                    errors.push(AppError::Plugin {
+                        plugin: current.plugin.clone(),
+                        source,
+                    });
                     None
                 }
             }
@@ -376,7 +400,7 @@ impl CoreController {
                 Ok(engine) => self.engine = Some(engine),
                 Err(e) => {
                     tracing::error!("failed to start local server: {e}");
-                    errors.push(e.to_string());
+                    errors.push(AppError::Engine(e));
                 }
             }
         }
@@ -385,10 +409,10 @@ impl CoreController {
         //    "已启用"的状态对用户是可见、一致的，失败原因由错误提示给出）
         self.apply_system_proxy();
 
-        if errors.is_empty() {
-            Ok(())
-        } else {
-            Err(anyhow::anyhow!(errors.join("\n")))
+        match errors.len() {
+            0 => Ok(()),
+            1 => Err(errors.pop().expect("one error")),
+            _ => Err(AppError::Multiple(errors)),
         }
     }
 
@@ -424,13 +448,13 @@ impl CoreController {
         *self.app.pac_url.write().expect("pac url lock") = effective;
 
         if let Err(e) = result {
-            self.report_error(format!("设置系统代理失败: {e:#}"));
+            self.report_error(AppError::Sysproxy(format!("{e:#}")));
         }
     }
 
     async fn save_and_publish(&mut self) {
         if let Err(e) = self.cfg.save(&self.dir) {
-            self.report_error(format!("保存配置失败: {e}"));
+            self.report_error(AppError::Save(e.to_string()));
         }
         self.publish();
         // 事件在接收端尚未建立时发送失败是正常的（如启动阶段）

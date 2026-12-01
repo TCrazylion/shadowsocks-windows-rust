@@ -10,10 +10,11 @@
 // 宏带进作用域，与内置 `#[test]` 相互展开直至递归上限。
 use std::net::{Ipv4Addr, TcpListener};
 use std::path::Path;
+use std::sync::{Mutex, MutexGuard, OnceLock};
 use std::time::Duration;
 
 use gpui_kit::prelude::*;
-use gpui_kit::test::{TestAppContextExt, TestWindowExt};
+use gpui_kit::test::TestWindowExt;
 use gpui_kit::{AnyWindowHandle, Entity, TestAppContext};
 
 use ss_core::config::GuiConfig;
@@ -21,6 +22,19 @@ use ss_core::controller::{AppHandle, CoreController};
 
 use crate::bridge::AppModel;
 use crate::windows::{config_window::ConfigWindow, log_window::LogWindow};
+
+/// 让本文件里的 UI 测试串行执行。
+///
+/// `rust_i18n::set_locale` 是进程全局的：`windows_render_in_every_language` 切换语言时，
+/// 并行运行的其他测试正在点击的按钮会因为文案变宽变窄而在指针底下挪位，
+/// 点击落空。真实程序只在启动时设定一次语言，不存在这个问题；这里串行即可。
+fn serial() -> MutexGuard<'static, ()> {
+    static SERIAL: OnceLock<Mutex<()>> = OnceLock::new();
+    SERIAL
+        .get_or_init(|| Mutex::new(()))
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
 
 fn free_port() -> u16 {
     TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
@@ -78,6 +92,7 @@ fn open_config_window(
 
 #[gpui_kit::test]
 fn config_window_applies_edits_through_the_controller(cx: &mut TestAppContext) {
+    let _serial = serial();
     let dir = tempfile::tempdir().unwrap();
     let (_runtime, app) = start_controller(dir.path());
     cx.update(gpui_kit::init);
@@ -136,7 +151,8 @@ fn config_window_applies_edits_through_the_controller(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
-async fn config_window_blocks_an_invalid_server_with_a_dialog(cx: &mut TestAppContext) {
+fn config_window_blocks_an_invalid_server_with_a_dialog(cx: &mut TestAppContext) {
+    let _serial = serial();
     let dir = tempfile::tempdir().unwrap();
     let (_runtime, app) = start_controller(dir.path());
     cx.update(gpui_kit::init);
@@ -148,11 +164,22 @@ async fn config_window_blocks_an_invalid_server_with_a_dialog(cx: &mut TestAppCo
         window.click("ok", cx);
     })
     .unwrap();
-    // wait_for 在超时仍未满足时自行 panic
-    cx.wait_for(handle, Duration::from_secs(2), |window, _| {
-        window.try_find("dialog").is_some()
-    })
-    .await;
+    // 对话框在 update 结束后的延迟任务里打开：跑完待执行任务、推进时钟，再找它
+    let mut shown = false;
+    for _ in 0..200 {
+        cx.run_until_parked();
+        shown = cx
+            .update_window(handle, |_, window, cx| {
+                window.render_frame(cx);
+                window.try_find("dialog").is_some()
+            })
+            .unwrap();
+        if shown {
+            break;
+        }
+        cx.executor().advance_clock(Duration::from_millis(10));
+    }
+    assert!(shown, "the invalid form must raise a dialog");
 
     std::thread::sleep(Duration::from_millis(100));
     assert!(
@@ -164,6 +191,7 @@ async fn config_window_blocks_an_invalid_server_with_a_dialog(cx: &mut TestAppCo
 
 #[gpui_kit::test]
 fn log_window_shows_new_lines_and_persists_preferences(cx: &mut TestAppContext) {
+    let _serial = serial();
     let dir = tempfile::tempdir().unwrap();
     let (_runtime, app) = start_controller(dir.path());
     cx.update(gpui_kit::init);
@@ -254,6 +282,7 @@ fn setup_window_opens_on_first_run_or_without_a_server(_: &mut TestAppContext) {
 /// 带着错误对话框的日志窗口。
 #[gpui_kit::test]
 fn first_run_opens_the_config_window_without_an_error_dialog(cx: &mut TestAppContext) {
+    let _serial = serial();
     let dir = tempfile::tempdir().unwrap();
     // 默认配置即"空服务器"；启动错误为 None（控制器测试另有覆盖）
     let (_runtime, app) = start_controller(dir.path());
@@ -274,4 +303,47 @@ fn first_run_opens_the_config_window_without_an_error_dialog(cx: &mut TestAppCon
         assert!(window.try_find(("server-row", 0usize)).is_some());
     })
     .unwrap();
+}
+
+/// 两种语言下各渲染一遍配置窗口与日志窗口：不 panic，且文案随语言切换。
+///
+/// 语言是进程全局的，这个测试会来回切换，所以要先拿到 [`serial`]。
+#[gpui_kit::test]
+fn windows_render_in_every_language(cx: &mut TestAppContext) {
+    let _serial = serial();
+    let dir = tempfile::tempdir().unwrap();
+    let (_runtime, app) = start_controller(dir.path());
+    cx.update(gpui_kit::init);
+    let (config, _config_view) = open_config_window(cx, &app);
+    let (log, _log_view) = cx.update(|cx| {
+        let app = app.clone();
+        gpui_kit::open_window(
+            crate::bridge::log_window_options(),
+            cx,
+            |window, cx| {
+                cx.new(|cx| LogWindow::new(app.clone(), window, cx))
+            },
+        )
+        .expect("open log window")
+    });
+
+    for locale in crate::i18n::LOCALES {
+        rust_i18n::set_locale(locale);
+        cx.update_window(config, |_, window, cx| {
+            window.render_frame(cx);
+            let expected = rust_i18n::t!("dialog.ok", locale = locale).to_string();
+            assert_eq!(window.find("ok").label(), Some(expected.as_str()), "locale {locale}");
+            // 文案长度不同（英文普遍更长），两种布局都要能算出来
+            assert!(window.find("apply").bounds().size.width > gpui_kit::px(0.));
+        })
+        .unwrap();
+        cx.update_window(log, |_, window, cx| {
+            window.render_frame(cx);
+            let expected = rust_i18n::t!("log.wrap_text", locale = locale).to_string();
+            assert_eq!(window.find("log-wrap").label(), Some(expected.as_str()), "locale {locale}");
+        })
+        .unwrap();
+    }
+    // 还原为默认语言
+    rust_i18n::set_locale("en");
 }

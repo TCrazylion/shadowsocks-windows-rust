@@ -7,7 +7,8 @@ use std::path::Path;
 use std::time::Duration;
 
 use ss_core::config::{GuiConfig, Server};
-use ss_core::controller::{AppHandle, Command, CoreController, Event};
+use ss_core::controller::{AppError, AppHandle, Command, CoreController, Event};
+use ss_core::ssengine::EngineStartError;
 
 fn free_port() -> u16 {
     TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
@@ -17,7 +18,7 @@ fn free_port() -> u16 {
         .port()
 }
 
-async fn start(dir: &Path, cfg: GuiConfig) -> (AppHandle, Option<String>) {
+async fn start(dir: &Path, cfg: GuiConfig) -> (AppHandle, Option<AppError>) {
     let buffer = ss_core::logging::init(dir, false);
     CoreController::start(dir.to_path_buf(), cfg, buffer).await
 }
@@ -43,9 +44,9 @@ async fn an_unconfigured_server_is_not_a_startup_error() {
     let dir = tempfile::tempdir().unwrap();
     // 首次运行的默认配置：只有一台空服务器
     let (app, startup_error) = start(dir.path(), GuiConfig::default()).await;
-    assert_eq!(
-        startup_error, None,
-        "having no server yet is the normal initial state, not an error"
+    assert!(
+        startup_error.is_none(),
+        "having no server yet is the normal initial state, not an error: {startup_error:?}"
     );
     quit(&app).await;
 }
@@ -54,9 +55,9 @@ async fn an_unconfigured_server_is_not_a_startup_error() {
 async fn an_occupied_local_port_is_reported_in_plain_words() {
     let dir = tempfile::tempdir().unwrap();
     let hogger = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-    let port = hogger.local_addr().unwrap().port();
+    let occupied = hogger.local_addr().unwrap().port();
     let cfg = GuiConfig {
-        localPort: port,
+        localPort: occupied,
         pacPort: free_port(),
         configs: vec![Server {
             server: "127.0.0.1".into(),
@@ -67,6 +68,13 @@ async fn an_occupied_local_port_is_reported_in_plain_words() {
     };
 
     let (app, startup_error) = start(dir.path(), cfg).await;
-    assert_eq!(startup_error, Some(format!("端口 {port} 已被占用")));
+    // 结构化错误：界面层据此翻译成当前语言的文案
+    assert!(
+        matches!(
+            startup_error,
+            Some(AppError::Engine(EngineStartError::PortInUse(port))) if port == occupied
+        ),
+        "unexpected startup error: {startup_error:?}"
+    );
     quit(&app).await;
 }
