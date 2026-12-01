@@ -32,6 +32,8 @@ serde_json = "1"
 # SIP002 URL handling
 base64 = "0.22"
 url = "2"
+# 订阅的到期时间（RFC 3339 / unix 秒 → 本地日期）
+chrono = { version = "0.4", default-features = false, features = ["std", "clock"] }
 
 # Logging
 tracing = "0.1"

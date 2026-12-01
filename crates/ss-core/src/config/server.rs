@@ -12,7 +12,7 @@ pub const SERVER_DEFAULT_PORT: u16 = 8388;
 const DEFAULT_SERVER_TIMEOUT_SEC: u32 = 5;
 
 /// 对应 C# `Server` 类。
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Server {
     #[serde(deserialize_with = "crate::config::deserialize_string_lenient")]

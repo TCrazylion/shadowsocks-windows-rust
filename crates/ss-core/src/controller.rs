@@ -4,20 +4,26 @@
 //! 接收命令（GUI/托盘任意线程可发），通过 broadcast 广播事件，并维护一份
 //! 供 UI 只读的配置快照。
 
+use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU16, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
 use std::sync::{Arc, RwLock};
+use std::time::Duration;
 
 use tokio::sync::{broadcast, mpsc, watch};
 
 use crate::config::{GuiConfig, LogViewerConfig, Server};
 use crate::logging::LogBuffer;
-use crate::net::Fetcher;
+use crate::net::{FetchError, Fetcher, SUBSCRIPTION_MAX_BYTES};
 use crate::pac::{self, PacServer};
 use crate::plugin::{PluginError, PluginManager};
 use crate::ssengine::{EngineStartError, SsEngine};
+use crate::subscription::{self, ParseError, Usage};
 use crate::sysproxy::SystemProxyManager;
+
+/// 启动后延迟多久自动更新全部订阅来源（对应 C# 的 10 秒）。
+pub const AUTO_UPDATE_DELAY: Duration = Duration::from_secs(10);
 
 // ---------------------------------------------------------------------------
 // 命令与事件
@@ -41,8 +47,16 @@ pub enum Command {
     SetSecureLocalPac(bool),
     /// 本地 / 在线 PAC 二选一（对应 C# `UseOnlinePAC`）
     SetUseOnlinePac(bool),
-    /// 保存在线 PAC 地址（对应 C# `SavePACUrl`）；在线 PAC 启用时系统代理随之刷新
+    /// 保存在线 PAC 地址（对应 C# `SavePacUrl`）；在线 PAC 启用时系统代理随之刷新
     SetPacUrl(String),
+    /// 更新一个订阅来源；`quiet` 为真时界面不逐条提示
+    UpdateOnlineConfig { url: String, quiet: bool },
+    /// 更新全部订阅来源（结束时给一条汇总）；`quiet` 为真时连汇总也不提示（启动后的自动更新）
+    UpdateAllOnlineConfig { quiet: bool },
+    /// 保存订阅来源列表（对应 C# `SaveOnlineConfigSource`）；新加进来的来源会立即更新
+    SaveOnlineConfigSource(Vec<String>),
+    /// 移除一个订阅来源及其服务器（对应 C# `RemoveOnlineConfig`）
+    RemoveOnlineConfig(String),
     /// 日志窗口偏好（置顶/换行）持久化，对应 `SaveLogViewerConfig`
     SaveLogViewerConfig(LogViewerConfig),
     /// 配置窗口首次关闭：首次运行引导结束
@@ -74,12 +88,47 @@ pub enum AppError {
     Multiple(Vec<AppError>),
 }
 
+/// 订阅更新失败原因（下载或解析）。文案由界面层翻译。
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum OnlineConfigError {
+    #[error("download failed: {0}")]
+    Fetch(#[from] FetchError),
+    #[error("invalid subscription: {0}")]
+    Parse(#[from] ParseError),
+}
+
+/// 一个订阅来源最近一次更新的结果。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SourceStatus {
+    /// 还没更新过
+    NeverUpdated,
+    Ok { count: usize },
+    Failed { error: OnlineConfigError },
+}
+
+/// 订阅来源的状态，供"在线配置"窗口显示。只在内存里，不落盘。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OnlineSource {
+    pub url: String,
+    /// 最近一次成功响应里的流量信息
+    pub usage: Usage,
+    pub status: SourceStatus,
+}
+
 #[derive(Debug, Clone)]
 pub enum Event {
     /// 配置发生变化（含启动时的首次推送）
     ConfigChanged(Box<GuiConfig>),
     /// 剪贴板导入结果：新增数，以及其中来自 legacy `ss://` 链接的条数
     ServersImported { count: usize, legacy: usize },
+    /// 一个订阅来源更新结束（成功时带服务器数）；`quiet` 为真时界面不逐条提示
+    OnlineConfigUpdated {
+        url: String,
+        result: Result<usize, OnlineConfigError>,
+        quiet: bool,
+    },
+    /// 全部订阅来源更新结束，`failed` 为失败的来源；`quiet` 为真时界面不提示
+    OnlineConfigUpdateAllDone { failed: Vec<String>, quiet: bool },
     /// 需要用户关注的错误（对应 C# controller_Errored 弹窗）
     Errored(AppError),
     /// 一切已停止，可以退出进程
@@ -97,6 +146,10 @@ pub struct AppHandle {
     pac_url: Arc<RwLock<String>>,
     /// 引擎（本地 SOCKS5）端口，0 表示没在运行（controller 单写；下载器据此决定直连还是经代理）
     engine_port: Arc<AtomicU16>,
+    /// 订阅来源的状态（controller 单写；"在线配置"窗口读）
+    online_sources: Arc<RwLock<Vec<OnlineSource>>>,
+    /// 控制器已开始退出：延迟任务（启动后的自动更新）据此作废
+    quitting: Arc<AtomicBool>,
     pub log_buffer: Arc<LogBuffer>,
 }
 
@@ -132,8 +185,18 @@ impl AppHandle {
         Fetcher::new(&self.snapshot(), self.engine_port())
     }
 
+    /// 订阅来源及其最近一次更新的状态，顺序同配置里的 `onlineConfigSource`。
+    pub fn online_sources(&self) -> Vec<OnlineSource> {
+        self.online_sources.read().expect("online sources lock").clone()
+    }
+
     fn set_engine_port(&self, port: Option<u16>) {
         self.engine_port.store(port.unwrap_or(0), Ordering::Release);
+    }
+
+    /// 控制器是否已开始退出。
+    pub fn is_quitting(&self) -> bool {
+        self.quitting.load(Ordering::Acquire)
     }
 }
 
@@ -152,10 +215,14 @@ pub struct CoreController {
 
     cmd_rx: mpsc::UnboundedReceiver<Command>,
     app: AppHandle,
+    /// 各订阅来源的流量信息与最近一次结果（键为来源地址）
+    source_states: HashMap<String, (Usage, SourceStatus)>,
     pac_file_changed: watch::Receiver<String>,
     /// PAC 服务的通知通道是否仍有效（发送端随 PAC 服务停止而 drop，
     /// 此时 `changed()` 会立即返回 Err，必须停用该 select 分支以免忙循环）
     pac_watch_alive: bool,
+    /// 启动后延迟自动更新订阅的任务；退出时取消
+    auto_update_task: Option<tokio::task::AbortHandle>,
 }
 
 impl CoreController {
@@ -170,6 +237,16 @@ impl CoreController {
         cfg: GuiConfig,
         log_buffer: Arc<LogBuffer>,
     ) -> (AppHandle, Option<AppError>) {
+        Self::start_with_auto_update_delay(dir, cfg, log_buffer, AUTO_UPDATE_DELAY).await
+    }
+
+    /// [`CoreController::start`]，并可指定启动后自动更新订阅的延迟（测试用）。
+    pub async fn start_with_auto_update_delay(
+        dir: PathBuf,
+        cfg: GuiConfig,
+        log_buffer: Arc<LogBuffer>,
+        auto_update_delay: Duration,
+    ) -> (AppHandle, Option<AppError>) {
         let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
         let (event_tx, _) = broadcast::channel(64);
         let (_pac_tx, pac_rx) = watch::channel(String::new());
@@ -180,6 +257,8 @@ impl CoreController {
             state: Arc::new(RwLock::new(cfg.clone())),
             pac_url: Arc::new(RwLock::new(String::new())),
             engine_port: Arc::new(AtomicU16::new(0)),
+            online_sources: Arc::new(RwLock::new(Vec::new())),
+            quitting: Arc::new(AtomicBool::new(false)),
             log_buffer,
         };
 
@@ -200,8 +279,10 @@ impl CoreController {
             plugins: PluginManager::new(),
             cmd_rx,
             app: app.clone(),
+            source_states: HashMap::new(),
             pac_file_changed: pac_rx,
             pac_watch_alive: false,
+            auto_update_task: None,
         };
 
         // 对应 ShadowsocksController.Start() → Reload()
@@ -211,6 +292,23 @@ impl CoreController {
         }
         // 首次推送配置快照
         controller.publish();
+
+        controller.publish_online_sources();
+
+        // 对应 C# Program.cs：启动 10 秒后自动更新全部订阅来源，失败只记日志
+        if !controller.cfg.onlineConfigSource.is_empty() {
+            let timer = tokio::spawn({
+                let app = app.clone();
+                async move {
+                    tokio::time::sleep(auto_update_delay).await;
+                    if !app.is_quitting() {
+                        tracing::info!("auto-updating online config sources");
+                        app.send(Command::UpdateAllOnlineConfig { quiet: true });
+                    }
+                }
+            });
+            controller.auto_update_task = Some(timer.abort_handle());
+        }
 
         tokio::spawn(async move {
             controller.run().await;
@@ -337,13 +435,134 @@ impl CoreController {
                     .events
                     .send(Event::ServersImported { count, legacy });
             }
+            Command::UpdateOnlineConfig { url, quiet } => {
+                self.update_one_source(&url, quiet).await;
+            }
+            Command::UpdateAllOnlineConfig { quiet } => {
+                let mut failed = Vec::new();
+                for url in self.cfg.onlineConfigSource.clone() {
+                    // 逐条只刷新窗口；提示由循环之后的汇总承担
+                    self.update_one_source(&url, true).await;
+                    if matches!(
+                        self.source_states.get(&url),
+                        Some((_, SourceStatus::Failed { .. }))
+                    ) {
+                        failed.push(url);
+                    }
+                }
+                let _ = self.app.events.send(Event::OnlineConfigUpdateAllDone { failed, quiet });
+            }
+            Command::SaveOnlineConfigSource(sources) => {
+                let previous = self.cfg.onlineConfigSource.clone();
+                self.cfg.onlineConfigSource = sources.clone();
+                self.source_states.retain(|url, _| sources.contains(url));
+                self.publish_online_sources();
+                self.save_and_publish().await;
+                // 新加进来的来源立即更新（C# 不更新，这里是有意改进）
+                for url in sources.iter().filter(|url| !previous.contains(url)) {
+                    self.update_one_source(url, false).await;
+                }
+            }
+            Command::RemoveOnlineConfig(url) => {
+                self.cfg.onlineConfigSource.retain(|source| source != &url);
+                self.source_states.remove(&url);
+                let previous = self.cfg.current_server().cloned();
+                subscription::remove_group(&mut self.cfg.configs, &url);
+                if self.cfg.configs.is_empty() {
+                    self.cfg.configs.push(Server::default());
+                }
+                self.relocate_selection(previous.as_ref());
+                if previous.as_ref() != self.cfg.current_server() {
+                    self.reload_or_report().await;
+                }
+                self.publish_online_sources();
+                self.save_and_publish().await;
+            }
             Command::Quit => {
+                self.app.quitting.store(true, Ordering::Release);
+                if let Some(task) = self.auto_update_task.take() {
+                    task.abort();
+                }
                 self.shutdown().await;
                 let _ = self.app.events.send(Event::QuitReady);
                 return false;
             }
         }
         true
+    }
+
+    // -----------------------------------------------------------------------
+    // SIP008 订阅
+    // -----------------------------------------------------------------------
+
+    /// 更新一个来源并广播结果（单条命令与"全部更新"共用）。
+    async fn update_one_source(&mut self, url: &str, quiet: bool) {
+        let result = self.update_online_config(url).await;
+        if let Err(error) = &result {
+            tracing::warn!("failed to update online config source {url}: {error}");
+            self.source_states.insert(
+                url.to_string(),
+                (Usage::default(), SourceStatus::Failed { error: error.clone() }),
+            );
+        }
+        self.publish_online_sources();
+        self.save_and_publish().await;
+        let _ = self.app.events.send(Event::OnlineConfigUpdated {
+            url: url.to_string(),
+            result,
+            quiet,
+        });
+    }
+
+    /// 对应 C# `UpdateOnlineConfigInternal` + `UpdateOnlineConfig`：
+    /// 下载并解析，整组替换后按 host:port 找回选中项（找不到回到第 0 台）。
+    /// 只有选中服务器的定义变了才重启引擎（C# 每次更新都重启）。
+    async fn update_online_config(&mut self, url: &str) -> Result<usize, OnlineConfigError> {
+        let fetcher = Fetcher::new(&self.cfg, self.app.engine_port());
+        let body = fetcher.fetch(url, SUBSCRIPTION_MAX_BYTES).await?;
+        let fresh = subscription::parse_subscription(&body)?;
+
+        let previous = self.cfg.current_server().cloned();
+        let count = fresh.servers.len();
+        subscription::replace_group(&mut self.cfg.configs, url, fresh.servers);
+        self.relocate_selection(previous.as_ref());
+        if previous.as_ref() != self.cfg.current_server() {
+            self.reload_or_report().await;
+        }
+        tracing::info!("updated {count} server(s) from {url}");
+        self.source_states.insert(
+            url.to_string(),
+            (fresh.usage, SourceStatus::Ok { count }),
+        );
+        Ok(count)
+    }
+
+    /// 更新后重新定位选中项（见 [`subscription::locate_selected`]）。
+    fn relocate_selection(&mut self, previous: Option<&Server>) {
+        let index = subscription::locate_selected(&self.cfg.configs, previous);
+        self.cfg.index = index as i32;
+    }
+
+    /// 把来源状态按配置顺序推给界面。
+    fn publish_online_sources(&self) {
+        let sources = self
+            .cfg
+            .onlineConfigSource
+            .iter()
+            .map(|url| {
+                let (usage, status) = self
+                    .source_states
+                    .get(url)
+                    .cloned()
+                    .unwrap_or((Usage::default(), SourceStatus::NeverUpdated));
+                OnlineSource {
+                    url: url.clone(),
+                    usage,
+                    status,
+                }
+            })
+            .collect();
+        *self.app.online_sources.write().expect("online sources lock") = sources;
     }
 
     fn report_error(&self, error: AppError) {

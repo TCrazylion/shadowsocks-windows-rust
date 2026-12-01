@@ -12,6 +12,7 @@ tray.servers: 服务器
 tray.edit_servers: 编辑服务器...
 tray.import_clipboard: 从剪贴板导入URL...
 tray.pac_menu: PAC
+tray.online_config: 在线配置...
 tray.local_pac: 使用本地 PAC
 tray.online_pac: 使用在线 PAC
 tray.edit_online_pac_url: 编辑在线 PAC 网址...
@@ -86,6 +87,32 @@ dialog.pac_url_title: 编辑在线 PAC 网址
 dialog.pac_url_hint: 请输入 PAC 网址（http:// 或 https://）
 dialog.pac_url_invalid: 不是合法的 http(s) 地址
 
+# ---- 在线配置（SIP008 订阅）窗口 ----
+online.title: 在线配置下发
+online.update: 更新
+online.update_all: 全部更新
+online.copy_link: 复制链接
+online.remove: 移除
+online.add: 添加
+online.url_label: URL
+online.url_placeholder: https://example.com/subscription
+online.url_invalid: 请输入 http:// 或 https:// 地址
+online.http_warning: 警告：通过明文 HTTP 获取在线配置不安全！
+online.remove_confirm: "移除该来源及由它导入的全部服务器？\n%{url}"
+online.no_sources: 还没有订阅来源。在下面粘贴订阅地址并点"添加"。
+online.never_updated: 尚未更新
+online.updated: "已更新 %{count} 台服务器"
+online.failed: 更新失败
+online.usage: "已用 %{used} / 剩余 %{remaining}"
+online.used: "已用 %{used}"
+online.remaining: "剩余 %{remaining}"
+online.expiry: "%{date} 到期"
+online.link_copied: 已复制链接
+online.update_success: 成功更新选定来源！
+online.update_failure: "更新失败，请查看日志获取更多信息。\n%{message}"
+online.update_all_success: 成功更新所有来源！
+online.update_all_failure: "下列来源更新失败:\n%{urls}"
+
 # ---- 错误（由 ss-core 的结构化错误翻译而来） ----
 error.port_in_use: "端口 %{port} 已被占用"
 error.port_reserved: "端口 %{port} 是系统保留端口"
@@ -114,3 +141,6 @@ error.fetch_too_large: "响应超过 %{limit} 字节的上限"
 error.fetch_connect: "连接失败: %{message}"
 error.fetch_redirects: 重定向次数过多
 error.fetch_other: "下载失败: %{message}"
+error.sub_not_json: 响应既不是 JSON 也不是 base64 的 ss:// 列表
+error.sub_invalid_server: "某台服务器的字段无效: %{message}"
+error.sub_empty: 响应里没有服务器

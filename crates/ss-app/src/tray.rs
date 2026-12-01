@@ -66,6 +66,7 @@ const ID_SECURE_PAC: &str = "secure_pac";
 const ID_EDIT_PAC_FILE: &str = "edit_pac_file";
 const ID_EDIT_USER_RULE: &str = "edit_user_rule";
 const ID_EDIT_ONLINE_PAC: &str = "edit_online_pac";
+const ID_ONLINE_CONFIG: &str = "online_config";
 const ID_SHARE_LAN: &str = "share_lan";
 const ID_AUTO_START: &str = "auto_start";
 const ID_SHOW_LOGS: &str = "show_logs";
@@ -374,6 +375,9 @@ fn run_tray(app: AppHandle) {
     let _ = pac_menu.append(&copy_pac_url);
     let _ = pac_menu.append(&edit_online_pac);
 
+    // ---- 在线配置 ----
+    let online_config = MenuItem::with_id(ID_ONLINE_CONFIG, t!("tray.online_config"), true, None);
+
     // ---- 其余开关 ----
     let share_lan = CheckMenuItem::with_id(
         ID_SHARE_LAN,
@@ -405,6 +409,7 @@ fn run_tray(app: AppHandle) {
     let _ = menu.append(&proxy_menu);
     let _ = menu.append(&servers_top);
     let _ = menu.append(&pac_menu);
+    let _ = menu.append(&online_config);
     let _ = menu.append(&share_lan);
     let _ = menu.append(&auto_start);
     let _ = menu.append(&PredefinedMenuItem::separator());
@@ -595,6 +600,7 @@ fn handle_menu_event(state: &SharedTray, id: &str) {
             crate::bridge::send(UiCommand::EditOnlinePacUrl { enable_after: false });
         }
         ID_COPY_PAC_URL => crate::bridge::send(UiCommand::CopyPacUrl),
+        ID_ONLINE_CONFIG => crate::bridge::send(UiCommand::OpenOnlineConfigWindow),
         ID_SECURE_PAC => {
             let secure = !app.snapshot().secureLocalPac;
             app.send(Command::SetSecureLocalPac(secure));
