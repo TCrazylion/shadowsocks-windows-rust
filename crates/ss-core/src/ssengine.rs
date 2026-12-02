@@ -9,8 +9,8 @@
 //! 是异步完成的，所以 [`SsEngine::stop`] 在外层任务结束后还会等到端口确实不可连接。
 //! 已经建立的连接不会被切断，它们自然结束（与 C# `Listener.Stop()` 一致）。
 
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-use std::sync::Arc;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use shadowsocks::config::{Mode, ServerAddr, ServerConfig, ServerSource};
@@ -255,12 +255,12 @@ impl SsEngine {
                     });
                     tracing::info!(
                         "engine started on {} ({} server(s))",
-                        bind_desc(cfg),
+                        bind_desc(&config),
                         config.server.len()
                     );
                     return Ok(Self {
                         task: Some(task),
-                        // 监听只可能是 127.0.0.1 或 0.0.0.0，回环地址都能探到
+                        // 任一模式下 IPv4 回环都在监听（[::] 双栈也能被 127.0.0.1 探到）
                         probe_addr: SocketAddr::from((Ipv4Addr::LOCALHOST, cfg.localPort)),
                         flow_stat,
                         balancer: Some(balancer),
@@ -402,9 +402,56 @@ async fn wait_port_released(addr: SocketAddr) {
     tracing::warn!("local port {} is still accepting connections after stop", addr.port());
 }
 
-fn bind_desc(cfg: &GuiConfig) -> String {
-    let host = if cfg.shareOverLan { "0.0.0.0" } else { "127.0.0.1" };
-    format!("{host}:{}", cfg.localPort)
+fn bind_desc(config: &SsConfig) -> String {
+    let addrs: Vec<String> = config
+        .local
+        .iter()
+        .filter_map(|l| match l.config.addr {
+            Some(ServerAddr::SocketAddr(addr)) => Some(addr.to_string()),
+            _ => None,
+        })
+        .collect();
+    addrs.join(", ")
+}
+
+/// 探测系统是否有可用的 IPv6（尝试绑定一次 `[::1]:0`）。结果进程内只探测一次。
+pub fn system_ipv6_available() -> bool {
+    static AVAILABLE: OnceLock<bool> = OnceLock::new();
+    *AVAILABLE.get_or_init(|| match std::net::TcpListener::bind("[::1]:0") {
+        Ok(_) => true,
+        Err(e) => {
+            tracing::warn!("IPv6 is not available on this system ({e}); falling back to IPv4-only listeners");
+            false
+        }
+    })
+}
+
+/// IPv6 开关的实际生效值：配置开启且系统有可用 IPv6。
+pub fn effective_ipv6(cfg: &GuiConfig) -> bool {
+    cfg.isIPv6Enabled && system_ipv6_available()
+}
+
+/// 本地代理与 PAC 服务共用的监听地址列表（TCP 与 UDP 同一列表）：
+/// - IPv6 关闭，或开启但系统无 IPv6：`127.0.0.1`（共享时 `0.0.0.0`），与旧版一致；
+/// - IPv6 开启、共享：仅 `[::]`（引擎在 `ipv6_only = false` 下对通配 v6 是双栈）；
+/// - IPv6 开启、未共享：`127.0.0.1` 与 `[::1]` 各一个监听（不重叠，无需双栈）。
+pub fn listen_addresses(cfg: &GuiConfig, ipv6_available: bool) -> Vec<IpAddr> {
+    let v4 = if cfg.shareOverLan {
+        Ipv4Addr::UNSPECIFIED
+    } else {
+        Ipv4Addr::LOCALHOST
+    };
+    if !cfg.isIPv6Enabled || !ipv6_available {
+        return vec![IpAddr::V4(v4)];
+    }
+    if cfg.shareOverLan {
+        vec![IpAddr::V6(Ipv6Addr::UNSPECIFIED)]
+    } else {
+        vec![
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+            IpAddr::V6(Ipv6Addr::LOCALHOST),
+        ]
+    }
 }
 
 /// `GuiConfig` → 引擎 `Config`（单服模式：仅当前选中的服务器）。
@@ -443,17 +490,19 @@ fn outbound_chain(
     }
 }
 
-/// 本地 SOCKS5/HTTP/UDP 监听部分（所有模式共用）。
+/// 本地 SOCKS5/HTTP/UDP 监听部分（所有模式共用；IPv6 开启时可有多个监听地址）。
 fn empty_local_config(cfg: &GuiConfig) -> SsConfig {
     let mut config = SsConfig::new(ConfigType::Local);
-    let bind_ip: IpAddr = if cfg.shareOverLan { "0.0.0.0" } else { "127.0.0.1" }
-        .parse()
-        .expect("static bind ip");
+    let addrs = listen_addresses(cfg, effective_ipv6(cfg));
     let mut local = LocalConfig::new(ProtocolType::Socks);
-    local.addr = Some(ServerAddr::from(SocketAddr::new(bind_ip, cfg.localPort)));
     // LocalConfig 默认 TcpOnly：C# 版同时提供 UDP relay
     local.mode = Mode::TcpAndUdp;
-    config.local.push(LocalInstanceConfig::with_local_config(local));
+    for ip in addrs {
+        local.addr = Some(ServerAddr::from(SocketAddr::new(ip, cfg.localPort)));
+        config
+            .local
+            .push(LocalInstanceConfig::with_local_config(local.clone()));
+    }
     config
 }
 
@@ -609,6 +658,37 @@ mod tests {
     fn empty_server_rejected() {
         let cfg = GuiConfig::default();
         assert!(build_config(&cfg, None).is_err());
+    }
+
+    /// V1：listen_addresses 四种输入的地址列表（规格第 2 节）。
+    #[test]
+    fn listen_addresses_per_spec() {
+        let loopback4 = IpAddr::from([127, 0, 0, 1]);
+        let v6_loopback = IpAddr::from([0, 0, 0, 0, 0, 0, 0, 1u16]);
+        let wildcard4 = IpAddr::from([0, 0, 0, 0]);
+        let wildcard6 = IpAddr::V6(Ipv6Addr::UNSPECIFIED);
+
+        // IPv6 关闭：无论探测结果如何都是单个 IPv4 地址
+        let off = GuiConfig {
+            isIPv6Enabled: false,
+            ..base_config()
+        };
+        assert_eq!(
+            (listen_addresses(&off, true), listen_addresses(&off, false)),
+            (vec![loopback4], vec![loopback4])
+        );
+
+        // IPv6 开启、未共享：127.0.0.1 与 ::1；系统无 IPv6 时退回仅 IPv4
+        let mut on = off;
+        on.isIPv6Enabled = true;
+        assert_eq!(listen_addresses(&on, true), vec![loopback4, v6_loopback]);
+        assert_eq!(listen_addresses(&on, false), vec![loopback4]);
+
+        // IPv6 开启、共享：仅一个双栈通配 v6；系统无 IPv6 时退回 0.0.0.0
+        let mut shared = on;
+        shared.shareOverLan = true;
+        assert_eq!(listen_addresses(&shared, true), vec![wildcard6]);
+        assert_eq!(listen_addresses(&shared, false), vec![wildcard4]);
     }
 
     fn proxy_cfg(proxy: ForwardProxyConfig) -> GuiConfig {
