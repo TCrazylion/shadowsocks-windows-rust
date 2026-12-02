@@ -122,21 +122,13 @@ fn locate_selected_server(
     configs: &[Server],
     fallback_index: usize,
 ) -> usize {
-    if let Some(prev) = target {
-        if let Some(idx) = configs.iter().position(|s| s == prev) {
-            return idx;
-        }
-        if let Some(idx) = configs.iter().position(|s| {
-            s.server == prev.server && s.server_port == prev.server_port && s.group == prev.group
-        }) {
-            return idx;
-        }
-    }
-    if fallback_index < configs.len() {
-        fallback_index
-    } else {
-        0
-    }
+    target
+        .and_then(|prev| prev.locate_in(configs))
+        .unwrap_or(if fallback_index < configs.len() {
+            fallback_index
+        } else {
+            0
+        })
 }
 
 fn encode_render_image(url: &str) -> Option<Arc<RenderImage>> {

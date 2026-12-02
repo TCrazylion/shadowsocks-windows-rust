@@ -881,11 +881,8 @@ impl CoreController {
     // 服务生命周期
     // -----------------------------------------------------------------------
 
-    /// 对应 `ShadowsocksController.Reload()`：按当前配置重建引擎/PAC/插件。
-    ///
-    /// 各服务独立启动：任一失败不影响其余服务，错误汇总后返回。
-    async fn reload_services(&mut self) -> Result<(), AppError> {
-        // 1. 停旧的
+    /// 停掉引擎、插件与 PAC，并撤掉对外公布的端口与流量句柄（重载与退出共用）。
+    async fn stop_services(&mut self) {
         if let Some(e) = self.engine.as_mut() {
             e.stop().await;
         }
@@ -897,6 +894,14 @@ impl CoreController {
             p.stop().await;
         }
         self.pac = None;
+    }
+
+    /// 对应 `ShadowsocksController.Reload()`：按当前配置重建引擎/PAC/插件。
+    ///
+    /// 各服务独立启动：任一失败不影响其余服务，错误汇总后返回。
+    async fn reload_services(&mut self) -> Result<(), AppError> {
+        // 1. 停旧的
+        self.stop_services().await;
         self.pac_watch_alive = false;
 
         // 缺失的 pac.txt / user-rule.txt 补上（对应 PACDaemon 构造函数）
@@ -1119,17 +1124,7 @@ impl CoreController {
         if let Err(e) = self.sysproxy.restore() {
             tracing::error!("failed to restore system proxy: {e:#}");
         }
-        if let Some(e) = self.engine.as_mut() {
-            e.stop().await;
-        }
-        self.engine = None;
-        self.app.set_engine_port(None);
-        self.app.set_flow_stat(None);
-        self.plugins.stop_all();
-        if let Some(p) = self.pac.as_mut() {
-            p.stop().await;
-        }
-        self.pac = None;
+        self.stop_services().await;
     }
 }
 

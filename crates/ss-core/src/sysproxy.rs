@@ -290,10 +290,6 @@ impl SystemProxyManager {
     fn backup_path(&self) -> PathBuf {
         self.dir.join(BACKUP_FILE)
     }
-
-    pub fn is_applied(&self) -> bool {
-        self.applied.is_some()
-    }
 }
 
 // ---------------------------------------------------------------------------

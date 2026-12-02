@@ -50,25 +50,26 @@ pub struct Fetcher {
     agent: Arc<ureq::Agent>,
     user_agent: String,
     proxy_port: Option<u16>,
-    connect_timeout: Duration,
-    total_timeout: Duration,
 }
 
 impl Fetcher {
     /// 按配置构造。`engine_port`：引擎（本地 SOCKS5）的端口，`None` 表示引擎没在运行、直连。
     pub fn new(cfg: &GuiConfig, engine_port: Option<u16>) -> Self {
-        Self::build(
-            engine_port,
-            cfg.user_agent_string(),
-            CONNECT_TIMEOUT,
-            TOTAL_TIMEOUT,
-        )
+        let user_agent = cfg.user_agent_string();
+        Self {
+            agent: Arc::new(build_agent(
+                engine_port,
+                &user_agent,
+                CONNECT_TIMEOUT,
+                TOTAL_TIMEOUT,
+            )),
+            user_agent,
+            proxy_port: engine_port,
+        }
     }
 
     /// 覆盖超时（测试用；生产用默认值）。
     pub fn with_timeouts(mut self, connect: Duration, total: Duration) -> Self {
-        self.connect_timeout = connect;
-        self.total_timeout = total;
         self.agent = Arc::new(build_agent(
             self.proxy_port,
             &self.user_agent,
@@ -76,26 +77,6 @@ impl Fetcher {
             total,
         ));
         self
-    }
-
-    fn build(
-        proxy_port: Option<u16>,
-        user_agent: String,
-        connect_timeout: Duration,
-        total_timeout: Duration,
-    ) -> Self {
-        Self {
-            agent: Arc::new(build_agent(
-                proxy_port,
-                &user_agent,
-                connect_timeout,
-                total_timeout,
-            )),
-            user_agent,
-            proxy_port,
-            connect_timeout,
-            total_timeout,
-        }
     }
 
     /// 请求是否经引擎转发。
@@ -119,7 +100,7 @@ impl Fetcher {
 
     /// [`Fetcher::fetch`] 的同步版本。
     pub fn fetch_sync(&self, url: &str, max_bytes: u64) -> Result<Vec<u8>, FetchError> {
-        check_url(url)?;
+        validate_http_url(url)?;
         let mut response = self.agent.get(url).call().map_err(map_error)?;
         response
             .body_mut()
@@ -145,15 +126,16 @@ pub fn redact_url(raw: &str) -> String {
     }
 }
 
-/// 只接受 http(s) 地址；订阅与更新都以此为前提。
-fn check_url(url: &str) -> Result<(), FetchError> {
-    let invalid = |reason| FetchError::InvalidUrl(url.to_string(), reason);
-    if url.trim().is_empty() {
+/// 只接受 http(s) 地址，返回去掉首尾空白后的地址；订阅、在线 PAC 与更新检查共用。
+pub fn validate_http_url(input: &str) -> Result<String, FetchError> {
+    let trimmed = input.trim();
+    let invalid = |reason| FetchError::InvalidUrl(input.to_string(), reason);
+    if trimmed.is_empty() {
         return Err(invalid("empty"));
     }
-    let parsed = Url::parse(url.trim()).map_err(|_| invalid("unparseable"))?;
+    let parsed = Url::parse(trimmed).map_err(|_| invalid("unparseable"))?;
     match parsed.scheme() {
-        "http" | "https" => Ok(()),
+        "http" | "https" => Ok(trimmed.to_string()),
         _ => Err(invalid("only http and https are allowed")),
     }
 }
@@ -214,24 +196,44 @@ mod tests {
 
     #[test]
     fn only_http_and_https_urls_are_accepted() {
-        assert!(check_url("https://example.com/sub?x=1").is_ok());
-        assert!(check_url("  http://127.0.0.1:8080/list ").is_ok());
         assert_eq!(
-            check_url(""),
+            validate_http_url("https://example.com/sub?x=1"),
+            Ok("https://example.com/sub?x=1".into())
+        );
+        assert_eq!(
+            validate_http_url("  http://127.0.0.1:8080/list "),
+            Ok("http://127.0.0.1:8080/list".into())
+        );
+        assert_eq!(
+            validate_http_url(" https://example.com/pac?x=1 "),
+            Ok("https://example.com/pac?x=1".into())
+        );
+        assert_eq!(
+            validate_http_url(""),
             Err(FetchError::InvalidUrl(String::new(), "empty"))
         );
         assert!(matches!(
-            check_url("ftp://example.com"),
+            validate_http_url("ftp://example.com"),
             Err(FetchError::InvalidUrl(_, "only http and https are allowed"))
         ));
         assert!(matches!(
-            check_url("file:///C:/x"),
+            validate_http_url("file:///C:/x"),
             Err(FetchError::InvalidUrl(_, "only http and https are allowed"))
         ));
         assert!(matches!(
-            check_url("not a url"),
+            validate_http_url("not a url"),
             Err(FetchError::InvalidUrl(_, "unparseable"))
         ));
+        for bad in [
+            "ftp://example.com/pac",
+            "example.com/pac",
+            "/pac",
+            "http://",
+            "ss://x@h:1",
+            "http://[::1",
+        ] {
+            assert!(validate_http_url(bad).is_err(), "{bad}");
+        }
     }
 
     #[test]

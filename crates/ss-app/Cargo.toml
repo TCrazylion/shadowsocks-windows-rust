@@ -18,12 +18,9 @@ image = "0.25"
 raw-window-handle = "0.6"
 
 tokio.workspace = true
-futures.workspace = true
-serde.workspace = true
 serde_json.workspace = true
 
 tracing.workspace = true
-anyhow.workspace = true
 
 # 界面文案（已在依赖图里：gpui-component 依赖它；各 crate 的 t! 后端彼此独立）
 rust-i18n = "4"

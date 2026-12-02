@@ -88,13 +88,8 @@ pub enum WindowKind {
 pub struct AppModel {
     pub app: AppHandle,
     pub cfg: GuiConfig,
-    pub config_window: Option<AnyWindowHandle>,
-    pub log_window: Option<AnyWindowHandle>,
-    pub online_config_window: Option<AnyWindowHandle>,
-    pub forward_proxy_window: Option<AnyWindowHandle>,
-    pub hotkey_window: Option<AnyWindowHandle>,
-    pub share_window: Option<AnyWindowHandle>,
-    pub update_window: Option<AnyWindowHandle>,
+    /// 各窗口的句柄，下标 = `WindowKind as usize`（长度 = `WindowKind` 的变体数）
+    windows: [Option<AnyWindowHandle>; 7],
     pub update_view: Option<Entity<UpdateWindow>>,
     /// 监听窗口关闭；Subscription 被 drop 即取消，必须一直持有
     _on_window_closed: Subscription,
@@ -115,40 +110,18 @@ impl AppModel {
         Self {
             app,
             cfg,
-            config_window: None,
-            log_window: None,
-            online_config_window: None,
-            forward_proxy_window: None,
-            hotkey_window: None,
-            share_window: None,
-            update_window: None,
+            windows: [None; 7],
             update_view: None,
             _on_window_closed: on_window_closed,
         }
     }
 
-    fn handle(&self, kind: WindowKind) -> Option<AnyWindowHandle> {
-        match kind {
-            WindowKind::Config => self.config_window,
-            WindowKind::Log => self.log_window,
-            WindowKind::OnlineConfig => self.online_config_window,
-            WindowKind::ForwardProxy => self.forward_proxy_window,
-            WindowKind::Hotkey => self.hotkey_window,
-            WindowKind::Share => self.share_window,
-            WindowKind::Update => self.update_window,
-        }
+    pub(crate) fn handle(&self, kind: WindowKind) -> Option<AnyWindowHandle> {
+        self.windows[kind as usize]
     }
 
-    fn set_handle(&mut self, kind: WindowKind, handle: Option<AnyWindowHandle>) {
-        match kind {
-            WindowKind::Config => self.config_window = handle,
-            WindowKind::Log => self.log_window = handle,
-            WindowKind::OnlineConfig => self.online_config_window = handle,
-            WindowKind::ForwardProxy => self.forward_proxy_window = handle,
-            WindowKind::Hotkey => self.hotkey_window = handle,
-            WindowKind::Share => self.share_window = handle,
-            WindowKind::Update => self.update_window = handle,
-        }
+    pub(crate) fn set_handle(&mut self, kind: WindowKind, handle: Option<AnyWindowHandle>) {
+        self.windows[kind as usize] = handle;
     }
 
     /// 窗口关闭时清除句柄（TitleBar 关闭按钮 / 系统关闭 / 窗口自行 remove）。
@@ -158,27 +131,13 @@ impl AppModel {
                 .as_ref()
                 .is_some_and(|handle| handle.window_id() == window_id)
         };
-        if is(&self.config_window) {
-            self.config_window = None;
-        }
-        if is(&self.log_window) {
-            self.log_window = None;
-        }
-        if is(&self.online_config_window) {
-            self.online_config_window = None;
-        }
-        if is(&self.forward_proxy_window) {
-            self.forward_proxy_window = None;
-        }
-        if is(&self.hotkey_window) {
-            self.hotkey_window = None;
-        }
-        if is(&self.share_window) {
-            self.share_window = None;
-        }
-        if is(&self.update_window) {
-            self.update_window = None;
+        if is(&self.windows[WindowKind::Update as usize]) {
             self.update_view = None;
+        }
+        for handle in &mut self.windows {
+            if is(handle) {
+                *handle = None;
+            }
         }
     }
 }
@@ -574,7 +533,7 @@ fn handle_update_download_finished(
     let model = model();
     match result {
         Ok(path) => {
-            if let Some(handle) = model.read(cx).update_window {
+            if let Some(handle) = model.read(cx).handle(WindowKind::Update) {
                 let _ = handle.update(cx, |_, window, _| window.remove_window());
             }
             reveal_in_explorer(&path);
@@ -857,7 +816,7 @@ pub(crate) fn edit_online_pac_url_in(
             t!("dialog.pac_url_hint"),
             &current,
             move |value, _, _| {
-                match ss_core::pac::validate_pac_url(value) {
+                match ss_core::net::validate_http_url(value) {
                     Ok(url) => {
                         app.send(Command::SetPacUrl(url));
                         if enable_after {
@@ -945,107 +904,83 @@ pub fn reveal_in_explorer(path: &std::path::Path) {
     }
 }
 
-pub fn config_window_options() -> WindowOptions {
+/// 各窗口共用的窗口选项：标题、位置、初始尺寸、最小尺寸。
+fn titled_window_options(
+    title: String,
+    origin: Point<Pixels>,
+    size: Size<Pixels>,
+    min_size: Size<Pixels>,
+) -> WindowOptions {
     WindowOptions {
-        window_bounds: Some(WindowBounds::Windowed(Bounds {
-            origin: point(px(180.), px(140.)),
-            size: size(px(940.), px(640.)),
-        })),
-        window_min_size: Some(size(px(760.), px(520.))),
+        window_bounds: Some(WindowBounds::Windowed(Bounds { origin, size })),
+        window_min_size: Some(min_size),
         titlebar: Some(TitlebarOptions {
-            title: Some(t!("config.title").to_string().into()),
+            title: Some(title.into()),
             ..TitleBar::title_bar_options()
         }),
         ..TitleBar::window_options()
     }
+}
+
+pub fn config_window_options() -> WindowOptions {
+    titled_window_options(
+        t!("config.title").to_string(),
+        point(px(180.), px(140.)),
+        size(px(940.), px(640.)),
+        size(px(760.), px(520.)),
+    )
 }
 
 pub fn forward_proxy_window_options() -> WindowOptions {
-    WindowOptions {
-        window_bounds: Some(WindowBounds::Windowed(Bounds {
-            origin: point(px(460.), px(220.)),
-            size: size(px(520.), px(460.)),
-        })),
-        window_min_size: Some(size(px(460.), px(360.))),
-        titlebar: Some(TitlebarOptions {
-            title: Some(t!("forward.title").to_string().into()),
-            ..TitleBar::title_bar_options()
-        }),
-        ..TitleBar::window_options()
-    }
+    titled_window_options(
+        t!("forward.title").to_string(),
+        point(px(460.), px(220.)),
+        size(px(520.), px(460.)),
+        size(px(460.), px(360.)),
+    )
 }
 
 pub fn online_config_window_options() -> WindowOptions {
-    WindowOptions {
-        window_bounds: Some(WindowBounds::Windowed(Bounds {
-            origin: point(px(420.), px(220.)),
-            size: size(px(560.), px(440.)),
-        })),
-        window_min_size: Some(size(px(480.), px(360.))),
-        titlebar: Some(TitlebarOptions {
-            title: Some(t!("online.title").to_string().into()),
-            ..TitleBar::title_bar_options()
-        }),
-        ..TitleBar::window_options()
-    }
+    titled_window_options(
+        t!("online.title").to_string(),
+        point(px(420.), px(220.)),
+        size(px(560.), px(440.)),
+        size(px(480.), px(360.)),
+    )
 }
 
 pub fn update_window_options() -> WindowOptions {
-    WindowOptions {
-        window_bounds: Some(WindowBounds::Windowed(Bounds {
-            origin: point(px(440.), px(220.)),
-            size: size(px(540.), px(420.)),
-        })),
-        window_min_size: Some(size(px(460.), px(340.))),
-        titlebar: Some(TitlebarOptions {
-            title: Some(t!("update.title").to_string().into()),
-            ..TitleBar::title_bar_options()
-        }),
-        ..TitleBar::window_options()
-    }
+    titled_window_options(
+        t!("update.title").to_string(),
+        point(px(440.), px(220.)),
+        size(px(540.), px(420.)),
+        size(px(460.), px(340.)),
+    )
 }
 
 pub fn log_window_options() -> WindowOptions {
-    WindowOptions {
-        window_bounds: Some(WindowBounds::Windowed(Bounds {
-            origin: point(px(320.), px(180.)),
-            size: size(px(860.), px(520.)),
-        })),
-        window_min_size: Some(size(px(600.), px(360.))),
-        titlebar: Some(TitlebarOptions {
-            title: Some(t!("log.title").to_string().into()),
-            ..TitleBar::title_bar_options()
-        }),
-        ..TitleBar::window_options()
-    }
+    titled_window_options(
+        t!("log.title").to_string(),
+        point(px(320.), px(180.)),
+        size(px(860.), px(520.)),
+        size(px(600.), px(360.)),
+    )
 }
 
 pub fn hotkey_window_options() -> WindowOptions {
-    WindowOptions {
-        window_bounds: Some(WindowBounds::Windowed(Bounds {
-            origin: point(px(340.), px(200.)),
-            size: size(px(620.), px(420.)),
-        })),
-        window_min_size: Some(size(px(540.), px(360.))),
-        titlebar: Some(TitlebarOptions {
-            title: Some(t!("hotkey.title").to_string().into()),
-            ..TitleBar::title_bar_options()
-        }),
-        ..TitleBar::window_options()
-    }
+    titled_window_options(
+        t!("hotkey.title").to_string(),
+        point(px(340.), px(200.)),
+        size(px(620.), px(420.)),
+        size(px(540.), px(360.)),
+    )
 }
 
 pub fn share_window_options() -> WindowOptions {
-    WindowOptions {
-        window_bounds: Some(WindowBounds::Windowed(Bounds {
-            origin: point(px(360.), px(200.)),
-            size: size(px(660.), px(400.)),
-        })),
-        window_min_size: Some(size(px(560.), px(360.))),
-        titlebar: Some(TitlebarOptions {
-            title: Some(t!("share.title").to_string().into()),
-            ..TitleBar::title_bar_options()
-        }),
-        ..TitleBar::window_options()
-    }
+    titled_window_options(
+        t!("share.title").to_string(),
+        point(px(360.), px(200.)),
+        size(px(660.), px(400.)),
+        size(px(560.), px(360.)),
+    )
 }

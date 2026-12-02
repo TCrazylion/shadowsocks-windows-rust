@@ -213,7 +213,7 @@ impl OnlineConfigWindow {
     /// 添加来源：地址必须是 http(s)，然后整份列表交给控制器（新来源会立即更新）。
     fn add_source(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let text = self.address.read(cx).value().to_string();
-        let Ok(url) = ss_core::pac::validate_pac_url(&text) else {
+        let Ok(url) = ss_core::net::validate_http_url(&text) else {
             window.push_notification(Notification::error(t!("online.url_invalid").to_string()), cx);
             return;
         };
