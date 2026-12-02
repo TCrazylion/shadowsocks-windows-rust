@@ -13,9 +13,11 @@
 //! - [`logging`]    ← NLog 相关（改为 tracing）
 //! - [`net`]        ← ShadowsocksController.GetHttpClient()（订阅 / 更新检查共用的下载器）
 //! - [`subscription`] ← Controller/Service/OnlineConfigResolver.cs（SIP008 订阅）
+//! - [`hotkey`]     ← Controller/System/Hotkeys/HotKeys.cs（全局热键解析/格式化/重复校验）
 
 pub mod config;
 pub mod controller;
+pub mod hotkey;
 pub mod ipc;
 pub mod logging;
 pub mod net;

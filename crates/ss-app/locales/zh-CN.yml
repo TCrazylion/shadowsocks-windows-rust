@@ -24,6 +24,7 @@ tray.edit_user_rule_file: 编辑用户规则文件...
 tray.allow_lan: 允许其他设备连入
 tray.auto_start: 开机启动
 tray.associate_ss_links: "关联 ss:// 链接"
+tray.edit_hotkeys: 编辑快捷键...
 tray.show_logs: 显示日志...
 tray.verbose_logging: 详细记录日志
 tray.show_plugin_output: 显示插件输出
@@ -133,6 +134,23 @@ forward.address_required: 地址不能为空。
 forward.port_range: 端口超出范围 (0, 65535]。
 forward.auth_pair: 用户名与密码必须同时填写。
 
+# ---- 编辑快捷键窗口 ----
+hotkey.title: 编辑快捷键
+hotkey.switch_system_proxy: 开关系统代理
+hotkey.switch_system_proxy_mode: 切换系统代理模式
+hotkey.switch_allow_lan: 开关局域网共享
+hotkey.show_logs: 显示日志
+hotkey.server_move_up: 切换到上一个服务器
+hotkey.server_move_down: 切换到下一个服务器
+hotkey.placeholder: 按下快捷键...
+hotkey.clear: 清空
+hotkey.reg_at_startup: 启动时注册快捷键
+hotkey.reg_all: 全部注册
+hotkey.status_invalid: 格式无效
+hotkey.status_duplicate: 快捷键重复
+hotkey.status_failed: 注册失败
+hotkey.save_blocked: 请先修正无效、重复或注册失败的快捷键再保存。
+
 # ---- 错误（由 ss-core 的结构化错误翻译而来） ----
 error.port_in_use: "端口 %{port} 已被占用"
 error.port_reserved: "端口 %{port} 是系统保留端口"
@@ -146,6 +164,7 @@ error.plugin_address_empty: 插件需要先填写服务器地址
 error.sysproxy_failed: "设置系统代理失败: %{message}"
 error.save_failed: "保存配置失败: %{message}"
 error.registry_update_failed: 无法修改注册表
+error.register_hotkey_failed: 注册快捷键失败
 error.invalid_address: 非法服务器地址
 error.invalid_port: 非法端口格式
 error.invalid_timeout: 非法超时格式

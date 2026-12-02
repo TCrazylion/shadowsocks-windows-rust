@@ -11,18 +11,22 @@
 //! `local::Server::server_balancer().context().flow_stat()` 取得。
 
 use std::cell::RefCell;
+use std::collections::VecDeque;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicIsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 
 use rust_i18n::t;
-use ss_core::config::GuiConfig;
+use ss_core::config::{GuiConfig, HotkeyConfig};
 use ss_core::controller::{AppHandle, Command};
+use ss_core::hotkey::HotkeyAction;
 use tray_icon::menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem, Submenu};
 use tray_icon::{MouseButton, TrayIcon, TrayIconBuilder, TrayIconEvent};
 
 use crate::bridge::UiCommand;
+use crate::hotkey::{ApplyReport, SlotApplyResult};
 use crate::i18n::server_label;
 
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
@@ -30,8 +34,8 @@ use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::Threading::GetCurrentThreadId;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, FindWindowW, GetWindowThreadProcessId,
-    HWND_MESSAGE, KillTimer, PostMessageW, PostQuitMessage, RegisterClassW, SetTimer, WM_TIMER,
-    WNDCLASSW,
+    HWND_MESSAGE, KillTimer, PostMessageW, PostQuitMessage, RegisterClassW, SetTimer, WM_HOTKEY,
+    WM_TIMER, WNDCLASSW,
 };
 
 // 图标资源（与 C# 版相同的素材）
@@ -71,6 +75,7 @@ const ID_ONLINE_CONFIG: &str = "online_config";
 const ID_SHARE_LAN: &str = "share_lan";
 const ID_AUTO_START: &str = "auto_start";
 const ID_PROTOCOL_ASSOC: &str = "protocol_assoc";
+const ID_EDIT_HOTKEYS: &str = "edit_hotkeys";
 const ID_SHOW_LOGS: &str = "show_logs";
 const ID_VERBOSE_LOG: &str = "verbose_log";
 const ID_PLUGIN_OUTPUT: &str = "plugin_output";
@@ -82,10 +87,11 @@ const ID_SERVER_PREFIX: &str = "srv-";
 // 跨线程通知
 // ---------------------------------------------------------------------------
 
-/// 投递到信号窗口的消息：刷新 / 处理事件信号 / 退出
+/// 投递到信号窗口的消息：刷新 / 处理事件信号 / 退出 / 热键同步
 const WM_APP_REFRESH: u32 = 0x8000;
 const WM_APP_SIGNAL: u32 = 0x8001;
 const WM_APP_QUIT: u32 = 0x8002;
+const WM_APP_HOTKEY: u32 = 0x8003;
 /// 兜底定时器：即便某个信号消息丢失，事件最多延迟这么久也会被处理
 const SIGNAL_TIMER_ID: usize = 1;
 const SIGNAL_TIMER_MS: u32 = 250;
@@ -115,6 +121,68 @@ fn post(message: u32) {
     if hwnd != 0 {
         // SAFETY: 句柄有效期间向本进程的窗口投递消息；窗口已销毁时调用只会失败，不会有副作用。
         unsafe { PostMessageW(hwnd as HWND, message, 0, 0) };
+    }
+}
+
+type HotkeyRequest = (
+    HotkeyConfig,
+    bool,
+    std::sync::mpsc::SyncSender<ApplyReport>,
+);
+
+static HOTKEY_REQUESTS: Mutex<VecDeque<HotkeyRequest>> = Mutex::new(VecDeque::new());
+
+fn unavailable_hotkey_report(cfg: &HotkeyConfig) -> ApplyReport {
+    std::array::from_fn(|idx| {
+        let action = HotkeyAction::ALL[idx];
+        let result = if action.get(cfg).trim().is_empty() {
+            SlotApplyResult::Empty
+        } else {
+            SlotApplyResult::RegisterFailed
+        };
+        (action, result)
+    })
+}
+
+/// 跨线程同步请求托盘线程应用热键配置；托盘未启动或超时时安全返回失败报告。
+pub(crate) fn apply_hotkeys_sync(cfg: &HotkeyConfig, rollback_on_failure: bool) -> ApplyReport {
+    // 启动窗口期：托盘线程刚 spawn，SIGNAL_HWND 可能需要几毫秒就绪
+    let deadline = Instant::now() + Duration::from_millis(500);
+    let mut hwnd = SIGNAL_HWND.load(Ordering::Acquire);
+    while hwnd == 0 && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+        hwnd = SIGNAL_HWND.load(Ordering::Acquire);
+    }
+    if hwnd == 0 {
+        return unavailable_hotkey_report(cfg);
+    }
+
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    {
+        let mut queue = HOTKEY_REQUESTS
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        queue.push_back((cfg.clone(), rollback_on_failure, tx));
+    }
+    // SAFETY: `hwnd` 为本进程托盘信号窗口句柄；窗口已销毁时投递只会返回 0。
+    let posted = unsafe { PostMessageW(hwnd as HWND, WM_APP_HOTKEY, 0, 0) };
+    if posted == 0 {
+        return unavailable_hotkey_report(cfg);
+    }
+    rx.recv_timeout(Duration::from_secs(2))
+        .unwrap_or_else(|_| unavailable_hotkey_report(cfg))
+}
+
+fn drain_hotkey_requests(hwnd: HWND) {
+    let requests: Vec<HotkeyRequest> = {
+        let mut queue = HOTKEY_REQUESTS
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        queue.drain(..).collect()
+    };
+    for (cfg, rollback_on_failure, reply_tx) in requests {
+        let report = crate::hotkey::apply_hotkeys_on_hwnd(hwnd, &cfg, rollback_on_failure);
+        let _ = reply_tx.send(report);
     }
 }
 
@@ -406,6 +474,7 @@ fn run_tray(app: AppHandle) {
         ss_core::protocol::is_associated(&exe),
         None,
     );
+    let edit_hotkeys = MenuItem::with_id(ID_EDIT_HOTKEYS, t!("tray.edit_hotkeys"), true, None);
     let show_logs = MenuItem::with_id(ID_SHOW_LOGS, t!("tray.show_logs"), true, None);
     let verbose_log =
         CheckMenuItem::with_id(ID_VERBOSE_LOG, t!("tray.verbose_logging"), true, cfg.isVerboseLogging, None);
@@ -427,6 +496,7 @@ fn run_tray(app: AppHandle) {
     let _ = menu.append(&share_lan);
     let _ = menu.append(&auto_start);
     let _ = menu.append(&protocol_assoc);
+    let _ = menu.append(&edit_hotkeys);
     let _ = menu.append(&PredefinedMenuItem::separator());
     let _ = menu.append(&show_logs);
     let _ = menu.append(&verbose_log);
@@ -660,6 +730,7 @@ fn handle_menu_event(state: &SharedTray, id: &str) {
                     .set_checked(ss_core::protocol::is_associated(&exe));
             }
         }
+        ID_EDIT_HOTKEYS => crate::bridge::send(UiCommand::OpenHotkeyWindow),
         ID_SHOW_LOGS => crate::bridge::send(UiCommand::OpenLogWindow),
         ID_VERBOSE_LOG => {
             let verbose = !app.snapshot().isVerboseLogging;
@@ -737,6 +808,22 @@ unsafe extern "system" fn signal_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, 
             tray.refresh_pending = true;
         }),
         WM_APP_SIGNAL => drain_signals(),
+        WM_APP_HOTKEY => drain_hotkey_requests(hwnd),
+        WM_HOTKEY => {
+            if let Some(action) = HotkeyAction::from_id(wparam as i32) {
+                let app = TRAY.with(|tray| {
+                    tray.borrow().state.as_ref().and_then(|state| {
+                        state
+                            .lock()
+                            .ok()
+                            .and_then(|guard| guard.as_ref().map(|t| t.app.clone()))
+                    })
+                });
+                if let Some(app) = app {
+                    crate::hotkey::dispatch_hotkey_action(action, &app);
+                }
+            }
+        }
         WM_APP_QUIT => {
             // SAFETY: 仅在本线程消息队列里登记退出。
             unsafe { PostQuitMessage(0) };
@@ -825,8 +912,9 @@ fn pump(state: SharedTray) {
         }
     }
 
-    // 收尾顺序：先停止接收通知，再拆窗口，最后销毁托盘图标
+    // 收尾顺序：先停止接收通知，再注销全局热键与拆窗口，最后销毁托盘图标
     SIGNAL_HWND.store(0, Ordering::Release);
+    crate::hotkey::unregister_all_on_hwnd(signal_hwnd);
     // SAFETY: 窗口与本定时器都由本线程创建。
     unsafe {
         KillTimer(signal_hwnd, SIGNAL_TIMER_ID);

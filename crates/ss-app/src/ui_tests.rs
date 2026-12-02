@@ -10,20 +10,22 @@
 // 宏带进作用域，与内置 `#[test]` 相互展开直至递归上限。
 use std::net::{Ipv4Addr, TcpListener};
 use std::path::Path;
-use std::sync::{Mutex, MutexGuard, OnceLock};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::Duration;
 
 use gpui_kit::prelude::*;
 use gpui_kit::test::TestWindowExt;
 use gpui_kit::{AnyWindowHandle, Entity, TestAppContext};
 
-use ss_core::config::GuiConfig;
+use ss_core::config::{GuiConfig, HotkeyConfig};
 use ss_core::controller::{AppHandle, Command, CoreController};
+use ss_core::hotkey::{HotkeySlotStatus, validate_hotkey_config};
 
 use crate::bridge::AppModel;
+use crate::hotkey::{ApplyReport, HotkeyApplyFn, SlotApplyResult};
 use crate::windows::{
     config_window::ConfigWindow, forward_proxy_window::ForwardProxyWindow,
-    log_window::LogWindow, online_config_window::OnlineConfigWindow,
+    hotkey_window::HotkeyWindow, log_window::LogWindow, online_config_window::OnlineConfigWindow,
 };
 
 /// 让本文件里的 UI 测试串行执行。
@@ -804,3 +806,180 @@ fn import_url_confirm_dialog_renders_and_waits_for_confirmation(cx: &mut TestApp
     }
     rust_i18n::set_locale("en");
 }
+
+fn stub_hotkey_report(cfg: &HotkeyConfig, fail_all_valid: bool) -> ApplyReport {
+    let validated = validate_hotkey_config(cfg);
+    std::array::from_fn(|idx| {
+        let (action, status) = &validated[idx];
+        let res = match status {
+            HotkeySlotStatus::Empty => SlotApplyResult::Empty,
+            HotkeySlotStatus::Invalid(_) => SlotApplyResult::ParseError,
+            HotkeySlotStatus::Duplicate { .. } => SlotApplyResult::Duplicate,
+            HotkeySlotStatus::Valid(_) => {
+                if fail_all_valid {
+                    SlotApplyResult::RegisterFailed
+                } else {
+                    SlotApplyResult::Registered
+                }
+            }
+        };
+        (*action, res)
+    })
+}
+
+fn open_hotkey_window(
+    cx: &mut TestAppContext,
+    app: &AppHandle,
+    apply_fn: HotkeyApplyFn,
+) -> (AnyWindowHandle, Entity<HotkeyWindow>) {
+    let app = app.clone();
+    cx.update(|cx| {
+        gpui_kit::open_window(
+            crate::bridge::hotkey_window_options(),
+            cx,
+            |_, cx| cx.new(|cx| HotkeyWindow::new_with_registrar(app.clone(), apply_fn, cx)),
+        )
+        .expect("open hotkey window")
+    })
+}
+
+/// U1 + U3：录制热键、忽略 Win 键、Backspace 清空、重新录制并保存落盘。
+#[gpui_kit::test]
+fn hotkey_window_record_clear_and_save(cx: &mut TestAppContext) {
+    let _serial = serial();
+    let dir = tempfile::tempdir().unwrap();
+    let (_runtime, app) = start_controller(dir.path());
+    cx.update(gpui_kit::init);
+
+    let apply_fn: HotkeyApplyFn = Arc::new(|cfg| stub_hotkey_report(cfg, false));
+    let (handle, view) = open_hotkey_window(cx, &app, apply_fn);
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.click(("hotkey-slot", 0usize), cx);
+    })
+    .unwrap();
+
+    cx.dispatch_keystroke(handle, gpui_kit::Keystroke::parse("ctrl-alt-f6").unwrap());
+    cx.dispatch_keystroke(handle, gpui_kit::Keystroke::parse("cmd-a").unwrap());
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(view.read(cx).draft.SwitchSystemProxy, "Ctrl+Alt+F6");
+    })
+    .unwrap();
+
+    cx.dispatch_keystroke(handle, gpui_kit::Keystroke::parse("backspace").unwrap());
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(view.read(cx).draft.SwitchSystemProxy.is_empty());
+    })
+    .unwrap();
+
+    cx.dispatch_keystroke(handle, gpui_kit::Keystroke::parse("ctrl-alt-f6").unwrap());
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.click("hotkey-reg-at-startup", cx);
+        window.click("hotkey-save", cx);
+    })
+    .unwrap();
+
+    wait_until(|| app.snapshot().hotkey.SwitchSystemProxy == "Ctrl+Alt+F6");
+    let saved = app.snapshot().hotkey;
+    assert_eq!(saved.SwitchSystemProxy, "Ctrl+Alt+F6");
+    assert!(saved.RegHotkeysAtStartup);
+}
+
+/// U2 + U4：重复/注册失败拦截保存，点过「全部注册」后点「取消」按原配置回滚。
+#[gpui_kit::test]
+fn hotkey_window_blocks_invalid_and_rolls_back_on_cancel(cx: &mut TestAppContext) {
+    let _serial = serial();
+    let dir = tempfile::tempdir().unwrap();
+    let (_runtime, app) = start_controller(dir.path());
+    cx.update(gpui_kit::init);
+
+    let calls: Arc<Mutex<Vec<HotkeyConfig>>> = Arc::new(Mutex::new(Vec::new()));
+    let fail_valid = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let calls_cb = calls.clone();
+    let fail_cb = fail_valid.clone();
+    let apply_fn: HotkeyApplyFn = Arc::new(move |cfg| {
+        calls_cb.lock().unwrap().push(cfg.clone());
+        stub_hotkey_report(cfg, fail_cb.load(std::sync::atomic::Ordering::SeqCst))
+    });
+    let (handle, view) = open_hotkey_window(cx, &app, apply_fn);
+
+    // 两个槽位录成相同热键 → 保存被拦截
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.click(("hotkey-slot", 0usize), cx);
+    })
+    .unwrap();
+    cx.dispatch_keystroke(handle, gpui_kit::Keystroke::parse("ctrl-alt-f7").unwrap());
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.click(("hotkey-slot", 1usize), cx);
+    })
+    .unwrap();
+    cx.dispatch_keystroke(handle, gpui_kit::Keystroke::parse("ctrl-alt-f7").unwrap());
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.click("hotkey-save", cx);
+    })
+    .unwrap();
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("hotkey-error-banner").is_some());
+        assert_eq!(view.read(cx).slot_results[0], SlotApplyResult::Duplicate);
+    })
+    .unwrap();
+    assert!(app.snapshot().hotkey.SwitchSystemProxy.is_empty());
+
+    // 清空槽位 1，模拟注册失败，点「全部注册」后点「取消」→ 触发按已保存配置回滚
+    fail_valid.store(true, std::sync::atomic::Ordering::SeqCst);
+    cx.update_window(handle, |_, window, cx| {
+        window.click(("hotkey-clear", 1usize), cx);
+        window.click("hotkey-reg-all", cx);
+    })
+    .unwrap();
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(
+            view.read(cx).slot_results[0],
+            SlotApplyResult::RegisterFailed
+        );
+        window.click("hotkey-cancel", cx);
+    })
+    .unwrap();
+
+    let recorded = calls.lock().unwrap();
+    assert_eq!(
+        serde_json::to_value(recorded.last().unwrap()).unwrap(),
+        serde_json::to_value(&app.snapshot().hotkey).unwrap()
+    );
+}
+
+/// U5：编辑快捷键窗口在中英文下均可正常渲染。
+#[gpui_kit::test]
+fn hotkey_window_renders_in_both_languages(cx: &mut TestAppContext) {
+    let _serial = serial();
+    let dir = tempfile::tempdir().unwrap();
+    let (_runtime, app) = start_controller(dir.path());
+    cx.update(gpui_kit::init);
+
+    let apply_fn: HotkeyApplyFn = Arc::new(|cfg| stub_hotkey_report(cfg, false));
+    let (handle, _view) = open_hotkey_window(cx, &app, apply_fn);
+
+    for locale in ["en", "zh-CN"] {
+        rust_i18n::set_locale(locale);
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(
+                window.try_find("hotkey-save").is_some(),
+                "hotkey window must render in {locale}"
+            );
+        })
+        .unwrap();
+    }
+    rust_i18n::set_locale("en");
+}
+

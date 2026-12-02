@@ -13,7 +13,7 @@ use std::time::Duration;
 
 use tokio::sync::{broadcast, mpsc, watch};
 
-use crate::config::{ForwardProxyConfig, GuiConfig, LogViewerConfig, Server};
+use crate::config::{ForwardProxyConfig, GuiConfig, HotkeyConfig, LogViewerConfig, Server};
 use crate::logging::LogBuffer;
 use crate::net::{FetchError, Fetcher, SUBSCRIPTION_MAX_BYTES};
 use crate::pac::{self, PacServer};
@@ -35,8 +35,14 @@ pub enum Command {
     SetProxyMode { enabled: bool, global: bool },
     /// 切换系统代理开关（保持当前模式）
     ToggleEnable(bool),
+    /// 仅在系统代理已启用时切换 PAC / Global 模式（对应 C# `SwitchSystemProxyModeCallback`）
+    ToggleProxyMode,
     /// 选中服务器（托盘菜单）
     SelectServer(usize),
+    /// 按相对偏移循环切换服务器并清除负载均衡策略
+    SelectRelativeServer(i32),
+    /// 保存热键配置（不重启代理引擎、不改系统代理）
+    SaveHotkeyConfig(HotkeyConfig),
     /// 配置窗口 OK/Apply：整体替换配置
     SaveConfig(Box<GuiConfig>),
     /// 托盘小开关
@@ -363,6 +369,12 @@ impl CoreController {
                 self.apply_system_proxy();
                 self.save_and_publish().await;
             }
+            Command::ToggleProxyMode => {
+                if toggle_proxy_mode(&mut self.cfg) {
+                    self.apply_system_proxy();
+                    self.save_and_publish().await;
+                }
+            }
             Command::SelectServer(index) => {
                 if index < self.cfg.configs.len() {
                     // 对应 SelectServerIndex：选中具体服务器即放弃负载策略
@@ -371,6 +383,16 @@ impl CoreController {
                     self.reload_or_report().await;
                     self.save_and_publish().await;
                 }
+            }
+            Command::SelectRelativeServer(delta) => {
+                if select_relative_server(&mut self.cfg, delta) {
+                    self.reload_or_report().await;
+                    self.save_and_publish().await;
+                }
+            }
+            Command::SaveHotkeyConfig(hotkey) => {
+                self.cfg.hotkey = hotkey;
+                self.save_and_publish().await;
             }
             Command::SaveConfig(new_cfg) => {
                 let mut new_cfg = *new_cfg;
@@ -745,5 +767,183 @@ impl CoreController {
             p.stop().await;
         }
         self.pac = None;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 纯状态转移（便于无副作用单测，不触碰真实系统代理）
+// ---------------------------------------------------------------------------
+
+/// 仅在系统代理启用时翻转 `global`（PAC ↔ Global）；未启用时 no-op。
+fn toggle_proxy_mode(cfg: &mut GuiConfig) -> bool {
+    if !cfg.enabled {
+        return false;
+    }
+    cfg.global = !cfg.global;
+    true
+}
+
+/// 在服务器列表内按 `delta` 做欧几里得循环回绕并清空 `strategy`。
+/// 列表为空，或目标下标与当前一致且 `strategy` 本身为空时返回 `false`（no-op）。
+fn select_relative_server(cfg: &mut GuiConfig, delta: i32) -> bool {
+    if cfg.configs.is_empty() {
+        return false;
+    }
+    let len = cfg.configs.len() as i64;
+    let target = (cfg.index as i64 + delta as i64).rem_euclid(len) as i32;
+    if target == cfg.index && cfg.strategy.is_empty() {
+        return false;
+    }
+    cfg.index = target;
+    cfg.strategy.clear();
+    true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn free_port() -> u16 {
+        std::net::TcpListener::bind("127.0.0.1:0")
+            .expect("bind ephemeral port")
+            .local_addr()
+            .expect("local addr")
+            .port()
+    }
+
+    async fn next_config_changed(rx: &mut broadcast::Receiver<Event>) -> GuiConfig {
+        loop {
+            match tokio::time::timeout(Duration::from_secs(5), rx.recv())
+                .await
+                .expect("wait for event")
+                .expect("event channel open")
+            {
+                Event::ConfigChanged(cfg) => return *cfg,
+                _ => continue,
+            }
+        }
+    }
+
+    /// H4 + J4：ToggleProxyMode 仅在代理启用时翻转 global，纯函数单测不触碰真实系统代理。
+    #[test]
+    fn toggle_proxy_mode_only_flips_when_enabled() {
+        let mut cfg = GuiConfig {
+            enabled: false,
+            global: false,
+            ..Default::default()
+        };
+        assert_eq!((toggle_proxy_mode(&mut cfg), cfg.global), (false, false));
+
+        cfg.enabled = true;
+        let first = (toggle_proxy_mode(&mut cfg), cfg.global);
+        let second = (toggle_proxy_mode(&mut cfg), cfg.global);
+        assert_eq!((first, second), ((true, true), (true, false)));
+    }
+
+    /// H5 边界：空列表与单台空策略不触发无谓重启。
+    #[test]
+    fn select_relative_server_skips_no_op_cases() {
+        let mut empty = GuiConfig::default();
+        let mut single = GuiConfig {
+            configs: vec![Server::default()],
+            index: 0,
+            ..Default::default()
+        };
+        assert_eq!(
+            (
+                select_relative_server(&mut empty, 1),
+                select_relative_server(&mut single, -1),
+            ),
+            (false, false)
+        );
+    }
+
+    /// H5 + H6 + J4：控制器在 enabled=false 下执行 SelectRelativeServer 循环回绕并清策略，
+    /// 以及 SaveHotkeyConfig 落盘同步且不触发服务重载。
+    #[tokio::test]
+    async fn relative_server_wraps_and_save_hotkey_persists_without_reload() {
+        let dir = tempfile::tempdir().unwrap();
+        let pac_port = free_port();
+        let local_port = if pac_port == 1080 { 1081 } else { 1080 };
+        let cfg = GuiConfig {
+            enabled: false,
+            localPort: local_port,
+            pacPort: pac_port,
+            index: 0,
+            strategy: "com.shadowsocks.strategy.balancing".into(),
+            configs: vec![
+                Server {
+                    remarks: "s0".into(),
+                    ..Default::default()
+                },
+                Server {
+                    remarks: "s1".into(),
+                    ..Default::default()
+                },
+                Server {
+                    remarks: "s2".into(),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+
+        let log_buffer = crate::logging::init(dir.path(), false);
+        let (app, startup_err) = CoreController::start_with_auto_update_delay(
+            dir.path().to_path_buf(),
+            cfg,
+            log_buffer,
+            Duration::from_secs(3600),
+        )
+        .await;
+        assert!(startup_err.is_none(), "startup error: {startup_err:?}");
+
+        let mut rx = app.subscribe();
+
+        // 0 - 1 → 2，同时清空 strategy
+        app.send(Command::SelectRelativeServer(-1));
+        let after_up = next_config_changed(&mut rx).await;
+        assert_eq!((after_up.index, after_up.strategy.as_str()), (2, ""));
+
+        // 2 + 1 → 0
+        app.send(Command::SelectRelativeServer(1));
+        let after_down = next_config_changed(&mut rx).await;
+        assert_eq!(after_down.index, 0);
+
+        // 删除 pac.txt 作为哨兵：reload_services() 会调用 touch_pac_files() 重建它
+        let pac_file = dir.path().join(crate::pac::PAC_FILE);
+        let _ = std::fs::remove_file(&pac_file);
+
+        let hk = HotkeyConfig {
+            SwitchSystemProxy: "Ctrl+Alt+A".into(),
+            RegHotkeysAtStartup: true,
+            ..Default::default()
+        };
+        app.send(Command::SaveHotkeyConfig(hk));
+        let _after_hk = next_config_changed(&mut rx).await;
+        let snap = app.snapshot();
+        let persisted = GuiConfig::load(dir.path());
+        assert_eq!(
+            (
+                snap.hotkey.SwitchSystemProxy.as_str(),
+                snap.hotkey.RegHotkeysAtStartup,
+                persisted.hotkey.SwitchSystemProxy.as_str(),
+                persisted.hotkey.RegHotkeysAtStartup,
+                pac_file.exists(),
+            ),
+            ("Ctrl+Alt+A", true, "Ctrl+Alt+A", true, false)
+        );
+
+        app.send(Command::Quit);
+        loop {
+            match tokio::time::timeout(Duration::from_secs(5), rx.recv())
+                .await
+                .expect("wait for quit")
+                .expect("event channel open")
+            {
+                Event::QuitReady => break,
+                _ => continue,
+            }
+        }
     }
 }
