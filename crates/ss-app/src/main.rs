@@ -34,6 +34,17 @@ use ss_core::controller::{Command, CoreController, Event};
 rust_i18n::i18n!("locales", fallback = "en");
 
 fn main() {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::UI::HiDpi::{
+            DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext,
+        };
+        // SAFETY: 进程启动最早期设置 DPI 感知上下文；返回 0（已被 manifest/外部设定或旧系统不支持）安全忽略。
+        unsafe {
+            let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        }
+    }
+
     let dir = ss_core::working_dir();
     let exe = std::env::current_exe().unwrap_or_default();
 

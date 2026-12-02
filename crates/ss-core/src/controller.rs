@@ -11,6 +11,7 @@ use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
+use shadowsocks_service::net::FlowStat;
 use tokio::sync::{broadcast, mpsc, watch};
 
 use crate::config::{ForwardProxyConfig, GuiConfig, HotkeyConfig, LogViewerConfig, Server};
@@ -154,6 +155,8 @@ pub struct AppHandle {
     pac_url: Arc<RwLock<String>>,
     /// 引擎（本地 SOCKS5）端口，0 表示没在运行（controller 单写；下载器据此决定直连还是经代理）
     engine_port: Arc<AtomicU16>,
+    /// 当前运行中引擎的流量统计句柄（controller 单写；UI 轮询只读）
+    flow_stat: Arc<RwLock<Option<Arc<FlowStat>>>>,
     /// 订阅来源的状态（controller 单写；"在线配置"窗口读）
     online_sources: Arc<RwLock<Vec<OnlineSource>>>,
     /// 控制器已开始退出：延迟任务（启动后的自动更新）据此作废
@@ -200,6 +203,28 @@ impl AppHandle {
 
     fn set_engine_port(&self, port: Option<u16>) {
         self.engine_port.store(port.unwrap_or(0), Ordering::Release);
+    }
+
+    /// 引擎累计发送与接收字节数 `(tx, rx)`；`None` 表示引擎未运行。
+    pub fn flow_totals(&self) -> Option<(u64, u64)> {
+        self.flow_stat
+            .read()
+            .expect("flow stat lock")
+            .as_ref()
+            .map(|s| (s.tx(), s.rx()))
+    }
+
+    fn set_flow_stat(&self, stat: Option<Arc<FlowStat>>) {
+        *self.flow_stat.write().expect("flow stat lock") = stat;
+    }
+
+    #[cfg(test)]
+    fn flow_stat_ptr(&self) -> Option<usize> {
+        self.flow_stat
+            .read()
+            .expect("flow stat lock")
+            .as_ref()
+            .map(|s| Arc::as_ptr(s) as usize)
     }
 
     /// 控制器是否已开始退出。
@@ -265,6 +290,7 @@ impl CoreController {
             state: Arc::new(RwLock::new(cfg.clone())),
             pac_url: Arc::new(RwLock::new(String::new())),
             engine_port: Arc::new(AtomicU16::new(0)),
+            flow_stat: Arc::new(RwLock::new(None)),
             online_sources: Arc::new(RwLock::new(Vec::new())),
             quitting: Arc::new(AtomicBool::new(false)),
             log_buffer,
@@ -621,6 +647,7 @@ impl CoreController {
         }
         self.engine = None;
         self.app.set_engine_port(None);
+        self.app.set_flow_stat(None);
         self.plugins.stop_all();
         if let Some(p) = self.pac.as_mut() {
             p.stop().await;
@@ -686,8 +713,10 @@ impl CoreController {
         if !unconfigured {
             match SsEngine::start(&self.cfg, endpoint).await {
                 Ok(engine) => {
+                    let flow_stat = engine.flow_stat();
                     self.engine = Some(engine);
                     self.app.set_engine_port(Some(self.cfg.localPort));
+                    self.app.set_flow_stat(Some(flow_stat));
                 }
                 Err(e) => {
                     tracing::error!("failed to start local server: {e}");
@@ -762,6 +791,7 @@ impl CoreController {
         }
         self.engine = None;
         self.app.set_engine_port(None);
+        self.app.set_flow_stat(None);
         self.plugins.stop_all();
         if let Some(p) = self.pac.as_mut() {
             p.stop().await;
@@ -803,12 +833,13 @@ fn select_relative_server(cfg: &mut GuiConfig, delta: i32) -> bool {
 mod tests {
     use super::*;
 
-    fn free_port() -> u16 {
-        std::net::TcpListener::bind("127.0.0.1:0")
-            .expect("bind ephemeral port")
-            .local_addr()
-            .expect("local addr")
-            .port()
+    fn free_port_pair() -> (u16, u16) {
+        let a = std::net::TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port a");
+        let b = std::net::TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port b");
+        (
+            a.local_addr().expect("local addr a").port(),
+            b.local_addr().expect("local addr b").port(),
+        )
     }
 
     async fn next_config_changed(rx: &mut broadcast::Receiver<Event>) -> GuiConfig {
@@ -863,8 +894,7 @@ mod tests {
     #[tokio::test]
     async fn relative_server_wraps_and_save_hotkey_persists_without_reload() {
         let dir = tempfile::tempdir().unwrap();
-        let pac_port = free_port();
-        let local_port = if pac_port == 1080 { 1081 } else { 1080 };
+        let (pac_port, local_port) = free_port_pair();
         let cfg = GuiConfig {
             enabled: false,
             localPort: local_port,
@@ -873,14 +903,20 @@ mod tests {
             strategy: "com.shadowsocks.strategy.balancing".into(),
             configs: vec![
                 Server {
+                    server: "127.0.0.1".into(),
+                    password: "secret".into(),
                     remarks: "s0".into(),
                     ..Default::default()
                 },
                 Server {
+                    server: "127.0.0.1".into(),
+                    password: "secret".into(),
                     remarks: "s1".into(),
                     ..Default::default()
                 },
                 Server {
+                    server: "127.0.0.1".into(),
+                    password: "secret".into(),
                     remarks: "s2".into(),
                     ..Default::default()
                 },
@@ -910,9 +946,9 @@ mod tests {
         let after_down = next_config_changed(&mut rx).await;
         assert_eq!(after_down.index, 0);
 
-        // 删除 pac.txt 作为哨兵：reload_services() 会调用 touch_pac_files() 重建它
-        let pac_file = dir.path().join(crate::pac::PAC_FILE);
-        let _ = std::fs::remove_file(&pac_file);
+        // 记录当前运行中引擎的 FlowStat 指针：SaveHotkeyConfig 不重启引擎则指针严格不变
+        let before_ptr = app.flow_stat_ptr();
+        assert!(before_ptr.is_some(), "engine should be running before SaveHotkeyConfig");
 
         let hk = HotkeyConfig {
             SwitchSystemProxy: "Ctrl+Alt+A".into(),
@@ -929,9 +965,9 @@ mod tests {
                 snap.hotkey.RegHotkeysAtStartup,
                 persisted.hotkey.SwitchSystemProxy.as_str(),
                 persisted.hotkey.RegHotkeysAtStartup,
-                pac_file.exists(),
+                app.flow_stat_ptr(),
             ),
-            ("Ctrl+Alt+A", true, "Ctrl+Alt+A", true, false)
+            ("Ctrl+Alt+A", true, "Ctrl+Alt+A", true, before_ptr)
         );
 
         app.send(Command::Quit);

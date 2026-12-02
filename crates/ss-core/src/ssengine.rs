@@ -10,6 +10,7 @@
 //! 已经建立的连接不会被切断，它们自然结束（与 C# `Listener.Stop()` 一致）。
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::sync::Arc;
 use std::time::Duration;
 
 use shadowsocks::config::{Mode, ServerAddr, ServerConfig};
@@ -19,6 +20,7 @@ use shadowsocks_service::config::{
     OutboundProxyAuth, OutboundProxyProtocol, ProtocolType, ServerInstanceConfig,
 };
 use shadowsocks_service::local;
+use shadowsocks_service::net::FlowStat;
 
 use crate::config::{ForwardProxyConfig, ForwardProxyError, GuiConfig};
 
@@ -60,6 +62,8 @@ pub struct SsEngine {
     task: Option<tokio::task::JoinHandle<()>>,
     /// 回环形式的监听地址，用于探测端口是否已释放
     probe_addr: SocketAddr,
+    /// 引擎累计流量统计句柄
+    flow_stat: Arc<FlowStat>,
 }
 
 impl SsEngine {
@@ -77,6 +81,7 @@ impl SsEngine {
         for attempt in 0..ATTEMPTS {
             match local::Server::new(config.clone()).await {
                 Ok(server) => {
+                    let flow_stat = server.server_balancer().context().flow_stat();
                     let task = tokio::spawn(async move {
                         if let Err(e) = server.run().await {
                             tracing::error!("local server terminated with error: {e}");
@@ -91,6 +96,7 @@ impl SsEngine {
                         task: Some(task),
                         // 监听只可能是 127.0.0.1 或 0.0.0.0，回环地址都能探到
                         probe_addr: SocketAddr::from((Ipv4Addr::LOCALHOST, cfg.localPort)),
+                        flow_stat,
                     });
                 }
                 Err(e) => {
@@ -115,6 +121,16 @@ impl SsEngine {
 
     pub fn is_running(&self) -> bool {
         self.task.as_ref().is_some_and(|t| !t.is_finished())
+    }
+
+    /// 引擎累计流量统计句柄（供 crate 内与集成测试读取）。
+    pub fn flow_stat(&self) -> Arc<FlowStat> {
+        Arc::clone(&self.flow_stat)
+    }
+
+    /// 引擎累计发送与接收字节数 `(tx, rx)`。
+    pub fn flow_totals(&self) -> (u64, u64) {
+        (self.flow_stat.tx(), self.flow_stat.rx())
     }
 
     /// 停止引擎（幂等）。返回时监听端口已经释放，可以在同一端口上立即重启。
