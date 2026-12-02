@@ -51,7 +51,14 @@ macro_rules! lenient_number {
                 serde_json::Value::Number(n) => n
                     .as_u64()
                     .and_then(|v| <$ty>::try_from(v).ok())
-                    .or_else(|| n.as_i64().and_then(|v| <$ty>::try_from(v).ok())),
+                    .or_else(|| n.as_i64().and_then(|v| <$ty>::try_from(v).ok()))
+                    // JSON 里整数值的浮点写法（`1080.0`）：as_u64/as_i64 都拿不到，
+                    // 按 f64 兜底；非整数值（`1080.5`）与越界仍然报错
+                    .or_else(|| {
+                        n.as_f64()
+                            .filter(|f| f.fract() == 0.0)
+                            .and_then(|f| <$ty>::try_from(f as i128).ok())
+                    }),
                 serde_json::Value::String(s) => s.trim().parse::<$ty>().ok(),
                 // 与 JSON.NET 一致：值类型遇到 null 保留默认值
                 serde_json::Value::Null => Some(<$ty>::default()),
@@ -662,6 +669,14 @@ mod tests {
         assert!(serde_json::from_str::<GuiConfig>(r#"{"localPort": 70000}"#).is_err());
         assert!(serde_json::from_str::<GuiConfig>(r#"{"localPort": "abc"}"#).is_err());
         assert!(serde_json::from_str::<GuiConfig>(r#"{"configs": [{"server_port": -1}]}"#).is_err());
+    }
+
+    #[test]
+    fn integral_float_ports_parse_but_fractions_fail() {
+        // JSON 里整数值的浮点写法（`1080.0`）不能让整份配置退回默认
+        let cfg: GuiConfig = serde_json::from_str(r#"{"localPort": 1080.0}"#).unwrap();
+        assert_eq!(cfg.localPort, 1080);
+        assert!(serde_json::from_str::<GuiConfig>(r#"{"localPort": 1080.5}"#).is_err());
     }
 
     #[test]

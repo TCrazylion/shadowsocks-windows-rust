@@ -275,6 +275,11 @@ async fn accept_from_any(listeners: &[TcpListener]) -> std::io::Result<(TcpStrea
     accepted
 }
 
+fn file_stamp(path: &Path) -> Option<(Option<std::time::SystemTime>, u64)> {
+    let meta = std::fs::metadata(path).ok()?;
+    Some((meta.modified().ok(), meta.len()))
+}
+
 async fn serve_loop(
     listeners: Vec<TcpListener>,
     state: Arc<PacServiceState>,
@@ -293,7 +298,11 @@ async fn serve_loop(
     let mut poll = tokio::time::interval(Duration::from_secs(2));
     poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
+    let pac_path = dir.join(PAC_FILE);
+    let user_rule_path = dir.join(USER_RULE_FILE);
     let mut last_user_rules = read_user_rules(&dir);
+    let mut last_user_rule_stamp = file_stamp(&user_rule_path);
+    let mut last_pac_stamp = file_stamp(&pac_path);
 
     loop {
         tokio::select! {
@@ -306,24 +315,34 @@ async fn serve_loop(
             _ = poll.tick() => {
                 // user-rule.txt 变化 → 重新合并进 pac.txt
                 // （对应 PacDaemon_UserRuleFileChanged → MergeAndWritePACFile）
-                let user_rules = read_user_rules(&dir);
-                if user_rules != last_user_rules {
-                    tracing::info!("detected user rule file change, regenerating PAC file");
-                    last_user_rules = user_rules.clone();
-                    let pac_path = dir.join(PAC_FILE);
-                    let current = pac_content(&dir);
-                    let merged = replace_user_rules(&current, &user_rules)
-                        .unwrap_or_else(|| generate_pac_content(&user_rules));
-                    if std::fs::write(&pac_path, &merged).is_err() {
-                        tracing::error!("failed to write {}", pac_path.display());
+                let user_rule_stamp = file_stamp(&user_rule_path);
+                if user_rule_stamp != last_user_rule_stamp {
+                    last_user_rule_stamp = user_rule_stamp;
+                    let user_rules = read_user_rules(&dir);
+                    if user_rules != last_user_rules {
+                        tracing::info!("detected user rule file change, regenerating PAC file");
+                        last_user_rules = user_rules.clone();
+                        let current = pac_content(&dir);
+                        let merged = replace_user_rules(&current, &user_rules)
+                            .unwrap_or_else(|| generate_pac_content(&user_rules));
+                        if std::fs::write(&pac_path, &merged).is_err() {
+                            tracing::error!("failed to write {}", pac_path.display());
+                        } else {
+                            // 同秒等长重写时 mtime 粒度可能一致，强制下面重读一次
+                            last_pac_stamp = None;
+                        }
                     }
                 }
 
-                let new_content = pac_content(&dir);
-                if new_content != state.content() {
-                    tracing::info!("detected PAC file change");
-                    *state.content.write().expect("pac content lock") = new_content.clone();
-                    let _ = content_changed.send(new_content);
+                let pac_stamp = file_stamp(&pac_path);
+                if pac_stamp != last_pac_stamp || pac_stamp.is_none() {
+                    let new_content = pac_content(&dir);
+                    last_pac_stamp = file_stamp(&pac_path);
+                    if new_content != state.content() {
+                        tracing::info!("detected PAC file change");
+                        *state.content.write().expect("pac content lock") = new_content.clone();
+                        let _ = content_changed.send(new_content);
+                    }
                 }
             }
             accepted = accept_from_any(&listeners) => {
@@ -334,6 +353,7 @@ async fn serve_loop(
                     }
                     Err(e) => {
                         tracing::warn!("PAC server accept error: {e}");
+                        tokio::time::sleep(Duration::from_millis(200)).await;
                     }
                 }
             }
@@ -399,7 +419,10 @@ async fn handle_connection(mut stream: TcpStream, state: Arc<PacServiceState>) {
         .unwrap_or_default();
     if !lines.any(|line| {
         match line.split_once(':') {
-            Some((k, v)) => k == "Host" && v.trim() == local_endpoint,
+            Some((k, v)) => {
+                k.trim().eq_ignore_ascii_case("Host")
+                    && v.trim().eq_ignore_ascii_case(&local_endpoint)
+            }
             None => false,
         }
     }) {
@@ -690,5 +713,58 @@ mod tests {
         assert!(body.contains("FindProxyForURL"), "{body}");
 
         server.stop().await;
+    }
+
+    #[tokio::test]
+    async fn pac_server_accepts_lowercase_host_header() {
+        let dir = tempfile::tempdir().unwrap();
+        touch_pac_files(dir.path()).unwrap();
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let cfg = GuiConfig {
+            pacPort: port,
+            localPort: 1080,
+            secureLocalPac: false,
+            ..Default::default()
+        };
+
+        let (tx, _rx) = watch::channel(String::new());
+        let mut server =
+            PacServer::start(cfg, dir.path().to_path_buf(), None, tx).await.unwrap();
+        let addr: SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
+
+        let mut stream = TcpStream::connect(addr).await.unwrap();
+        stream
+            .write_all(format!("GET /pac HTTP/1.1\r\nhost: {addr}\r\n\r\n").as_bytes())
+            .await
+            .unwrap();
+        let mut out = Vec::new();
+        let _ = tokio::time::timeout(Duration::from_secs(5), stream.read_to_end(&mut out)).await;
+        let resp = String::from_utf8_lossy(&out);
+        assert!(resp.starts_with("HTTP/1.1 200 OK"), "{resp}");
+
+        server.stop().await;
+    }
+
+    #[test]
+    fn file_stamp_tracks_creation_update_and_removal() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sample.txt");
+
+        assert_eq!(file_stamp(&path), None);
+
+        std::fs::write(&path, "abc").unwrap();
+        let s1 = file_stamp(&path);
+        assert!(s1.is_some());
+
+        std::fs::write(&path, "abcdef").unwrap();
+        let s2 = file_stamp(&path);
+        assert_ne!(s2, s1);
+
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(file_stamp(&path), None);
     }
 }

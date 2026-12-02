@@ -17,7 +17,7 @@ use gpui_kit::prelude::*;
 use gpui_kit::test::TestWindowExt;
 use gpui_kit::{AnyWindowHandle, Entity, TestAppContext};
 
-use ss_core::config::{GuiConfig, HotkeyConfig};
+use ss_core::config::{GuiConfig, HotkeyConfig, Server};
 use ss_core::controller::{AppHandle, Command, CoreController};
 use ss_core::hotkey::{HotkeySlotStatus, validate_hotkey_config};
 
@@ -52,17 +52,22 @@ fn free_port() -> u16 {
 
 /// 起一个真实的控制器。服务器为空，引擎启动失败属预期；系统代理保持未启用。
 fn start_controller(dir: &Path) -> (tokio::runtime::Runtime, AppHandle) {
-    let runtime = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(2)
-        .enable_all()
-        .build()
-        .unwrap();
     let cfg = GuiConfig {
         firstRun: false,
         localPort: free_port(),
         pacPort: free_port(),
         ..Default::default()
     };
+    start_controller_with(dir, cfg)
+}
+
+/// 同 [`start_controller`]，但用给定的初始配置（系统代理保持未启用）。
+fn start_controller_with(dir: &Path, cfg: GuiConfig) -> (tokio::runtime::Runtime, AppHandle) {
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
     let buffer = ss_core::logging::init(dir, false);
     let (app, _startup_error) =
         runtime.block_on(CoreController::start(dir.to_path_buf(), cfg, buffer));
@@ -78,6 +83,35 @@ fn wait_until(done: impl Fn() -> bool) {
         std::thread::sleep(Duration::from_millis(10));
     }
     panic!("controller did not process the command in time");
+}
+
+/// 等错误/确认对话框出现（对话框在 update 结束后的延迟任务里打开）。
+fn wait_for_dialog(cx: &mut TestAppContext, handle: AnyWindowHandle) -> bool {
+    for _ in 0..200 {
+        cx.run_until_parked();
+        let shown = cx
+            .update_window(handle, |_, window, cx| {
+                window.render_frame(cx);
+                window.try_find("dialog").is_some()
+            })
+            .unwrap();
+        if shown {
+            return true;
+        }
+        cx.executor().advance_clock(Duration::from_millis(10));
+    }
+    false
+}
+
+/// 一台已配置的测试服务器：loopback 地址 + 密码，端口与超时可指定。
+fn test_server(host: &str, port: u16, timeout: u32) -> Server {
+    Server {
+        server: host.into(),
+        server_port: port,
+        password: "secret".into(),
+        timeout,
+        ..Default::default()
+    }
 }
 
 fn open_config_window(
@@ -244,6 +278,148 @@ fn config_window_renders_in_strategy_mode(cx: &mut TestAppContext) {
         );
     })
     .unwrap();
+}
+
+/// 越界值不在当前选中行也拦得住：切换选中行会把表单写回工作副本，
+/// 之后点"确定"必须弹错误提示且不发 SaveConfig。
+#[gpui_kit::test]
+fn config_window_rejects_out_of_range_values_on_any_row(cx: &mut TestAppContext) {
+    let _serial = serial();
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = GuiConfig {
+        firstRun: false,
+        localPort: free_port(),
+        pacPort: free_port(),
+        index: 0,
+        configs: vec![test_server("127.0.0.1", 8388, 5), test_server("127.0.0.2", 8389, 10)],
+        ..Default::default()
+    };
+    let (_runtime, app) = start_controller_with(dir.path(), cfg);
+    cx.update(gpui_kit::init);
+    let (handle, _view) = open_config_window(cx, &app);
+
+    // 行 0 在表单里：超时框在折叠线以下点不到，点"备注"后用 Tab 把焦点移过去再改值
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.click("input-remarks", cx);
+        window.press("tab", cx);
+        window.press("ctrl-a", cx);
+        window.input("999", cx);
+    })
+    .unwrap();
+    // 切到行 1：行 0 连同超时 999 被写回工作副本，越界值不再处于选中行
+    cx.update_window(handle, |_, window, cx| window.click(("server-row", 1usize), cx))
+        .unwrap();
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.click("ok", cx);
+    })
+    .unwrap();
+
+    assert!(
+        wait_for_dialog(cx, handle),
+        "an out-of-range value on any row must raise a dialog"
+    );
+    std::thread::sleep(Duration::from_millis(100));
+    assert_eq!(
+        app.snapshot().configs[0].timeout, 5,
+        "no SaveConfig may leave the window"
+    );
+    assert!(
+        !dir.path().join("gui-config.json").exists(),
+        "nothing may be saved"
+    );
+}
+
+/// 高可用策略下保存：策略与 index(-1) 原样保留，其他开关（便携模式）照常生效并落盘。
+/// 不碰"允许其他设备连入"：那会让本地服务绑定通配地址并触发防火墙弹窗。
+#[gpui_kit::test]
+fn config_window_save_keeps_strategy_and_selection_in_strategy_mode(cx: &mut TestAppContext) {
+    use ss_core::strategy::STRATEGY_HA_ID;
+
+    let _serial = serial();
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = GuiConfig {
+        firstRun: false,
+        localPort: free_port(),
+        pacPort: free_port(),
+        portableMode: false,
+        strategy: STRATEGY_HA_ID.into(),
+        index: -1,
+        configs: vec![
+            test_server("127.0.0.1", 8388, 5),
+            test_server("127.0.0.2", 8389, 5),
+            test_server("127.0.0.3", 8390, 5),
+        ],
+        ..Default::default()
+    };
+    let (_runtime, app) = start_controller_with(dir.path(), cfg);
+    cx.update(gpui_kit::init);
+    let (handle, _view) = open_config_window(cx, &app);
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.click("portable-mode", cx);
+    })
+    .unwrap();
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.click("ok", cx);
+    })
+    .unwrap();
+
+    // 策略模式下控制器要先走完启动期的引擎流程才轮到新命令：放宽等待预算
+    let mut saved = None;
+    for _ in 0..300 {
+        if app.snapshot().portableMode && GuiConfig::load(dir.path()).portableMode {
+            saved = Some(GuiConfig::load(dir.path()));
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let saved = saved.expect("the save must turn portableMode on");
+    assert_eq!(
+        app.snapshot().strategy, STRATEGY_HA_ID,
+        "the strategy must survive the save"
+    );
+    assert_eq!(app.snapshot().index, -1, "index must stay -1 in strategy mode");
+    assert!(!app.snapshot().shareOverLan, "shareOverLan must stay off in tests");
+    assert_eq!(saved.strategy, STRATEGY_HA_ID);
+    assert_eq!(saved.index, -1);
+}
+
+/// 单服模式照旧：保存后 index 记为当前选中行，strategy 保持为空。
+#[gpui_kit::test]
+fn config_window_save_records_selection_in_single_server_mode(cx: &mut TestAppContext) {
+    let _serial = serial();
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = GuiConfig {
+        firstRun: false,
+        localPort: free_port(),
+        pacPort: free_port(),
+        index: 0,
+        configs: vec![test_server("127.0.0.1", 8388, 5), test_server("127.0.0.2", 8389, 5)],
+        ..Default::default()
+    };
+    let (_runtime, app) = start_controller_with(dir.path(), cfg);
+    cx.update(gpui_kit::init);
+    let (handle, _view) = open_config_window(cx, &app);
+
+    // 切到行 1 再点"确定"
+    cx.update_window(handle, |_, window, cx| window.click(("server-row", 1usize), cx))
+        .unwrap();
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.click("ok", cx);
+    })
+    .unwrap();
+
+    wait_until(|| app.snapshot().index == 1);
+    assert!(
+        app.snapshot().strategy.is_empty(),
+        "strategy must stay empty in single-server mode"
+    );
+    wait_until(|| GuiConfig::load(dir.path()).index == 1);
 }
 
 #[gpui_kit::test]
@@ -1117,6 +1293,105 @@ fn share_window_switches_servers_copies_url_and_renders_both_locales(cx: &mut Te
         .unwrap();
     }
     rust_i18n::set_locale("en");
+}
+
+#[gpui_kit::test]
+fn share_window_follows_selected_server_when_list_reorders(cx: &mut TestAppContext) {
+    let _serial = serial();
+    let dir = tempfile::tempdir().unwrap();
+    let s1 = Server {
+        server: "127.0.0.1".into(),
+        server_port: 8388,
+        password: "pass1".into(),
+        method: "aes-256-gcm".into(),
+        remarks: "node-1".into(),
+        ..Default::default()
+    };
+    let s2 = Server {
+        server: "127.0.0.2".into(),
+        server_port: 8389,
+        password: "pass2".into(),
+        method: "chacha20-ietf-poly1305".into(),
+        remarks: "node-2".into(),
+        ..Default::default()
+    };
+    let expected_url_1 = s1.get_url(false);
+    let expected_url_2 = s2.get_url(false);
+    let cfg = GuiConfig {
+        firstRun: false,
+        localPort: free_port(),
+        pacPort: free_port(),
+        shareOverLan: false,
+        index: 0,
+        configs: vec![s1.clone(), s2.clone()],
+        ..Default::default()
+    };
+    let (_runtime, app) = start_controller_with(dir.path(), cfg);
+    cx.update(gpui_kit::init);
+
+    let (handle, view, model) = cx.update(|cx| {
+        let model = cx.new(|cx| AppModel::new(app.clone(), cx));
+        let model_for_window = model.clone();
+        let (handle, view) = gpui_kit::open_window(
+            crate::bridge::share_window_options(),
+            cx,
+            |window, cx| cx.new(|cx| ShareWindow::new(app.clone(), model_for_window, window, cx)),
+        )
+        .expect("open share window");
+        (handle, view, model)
+    });
+
+    // 点击选中下标 1 的 s2
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.click(("share-server", 1usize), cx);
+    })
+    .unwrap();
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(view.read(cx).cached_url, expected_url_2);
+    })
+    .unwrap();
+
+    // 重排服务器列表为 [s2, s1]（s2 从下标 1 移到下标 0）
+    let mut reordered = app.snapshot();
+    reordered.configs = vec![s2.clone(), s1.clone()];
+    app.send(Command::SaveConfig(Box::new(reordered)));
+    wait_until(|| app.snapshot().configs.first() == Some(&s2));
+    cx.update(|cx| {
+        model.update(cx, |m, cx| {
+            m.cfg = app.snapshot();
+            cx.notify();
+        });
+    });
+    cx.run_until_parked();
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(view.read(cx).cached_url, expected_url_2);
+        assert_eq!(view.read(cx).selected_index, 0);
+    })
+    .unwrap();
+
+    // 删除 s2、只剩 [s1]，自动回退到剩余项且不越界
+    let mut trimmed = app.snapshot();
+    trimmed.configs = vec![s1.clone()];
+    app.send(Command::SaveConfig(Box::new(trimmed)));
+    wait_until(|| app.snapshot().configs.len() == 1);
+    cx.update(|cx| {
+        model.update(cx, |m, cx| {
+            m.cfg = app.snapshot();
+            cx.notify();
+        });
+    });
+    cx.run_until_parked();
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(view.read(cx).cached_url, expected_url_1);
+        assert_eq!(view.read(cx).selected_index, 0);
+    })
+    .unwrap();
 }
 
 #[gpui_kit::test]

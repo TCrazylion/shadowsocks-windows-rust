@@ -16,7 +16,7 @@ use tokio::sync::{broadcast, mpsc, watch};
 
 use crate::config::{ForwardProxyConfig, GuiConfig, HotkeyConfig, LogViewerConfig, Server};
 use crate::logging::LogBuffer;
-use crate::net::{FetchError, Fetcher, SUBSCRIPTION_MAX_BYTES};
+use crate::net::{redact_url, FetchError, Fetcher, SUBSCRIPTION_MAX_BYTES};
 use crate::pac::{self, PacServer};
 use crate::plugin::{PluginError, PluginManager};
 use crate::ssengine::{BalancingScheduleOptions, EngineStartError, ServerEndpoint, SsEngine};
@@ -597,7 +597,10 @@ impl CoreController {
                 // 下载期间被移除的来源不再应用，否则它的服务器会去而复返
                 let removed = registered && !self.cfg.onlineConfigSource.contains(&url);
                 if removed {
-                    tracing::debug!("skipping the update of removed online config source {url}");
+                    tracing::debug!(
+                        "skipping the update of removed online config source {}",
+                        redact_url(&url)
+                    );
                 } else {
                     self.apply_source_update(&url, result, quiet).await;
                 }
@@ -606,7 +609,10 @@ impl CoreController {
                 let mut failed = Vec::new();
                 for (url, result) in results {
                     if !self.cfg.onlineConfigSource.contains(&url) {
-                        tracing::debug!("skipping the update of removed online config source {url}");
+                        tracing::debug!(
+                            "skipping the update of removed online config source {}",
+                            redact_url(&url)
+                        );
                         continue;
                     }
                     // 逐条只刷新窗口；提示由循环之后的汇总承担
@@ -783,7 +789,10 @@ impl CoreController {
             Err(error) => Err(OnlineConfigError::Fetch(error)),
         };
         if let Err(error) = &result {
-            tracing::warn!("failed to update online config source {url}: {error}");
+            tracing::warn!(
+                "failed to update online config source {}: {error}",
+                redact_url(url)
+            );
             self.source_states.insert(
                 url.to_string(),
                 (Usage::default(), SourceStatus::Failed { error: error.clone() }),
@@ -821,7 +830,7 @@ impl CoreController {
                 self.reload_or_report().await;
             }
         }
-        tracing::info!("updated {count} server(s) from {url}");
+        tracing::info!("updated {count} server(s) from {}", redact_url(url));
         self.source_states.insert(
             url.to_string(),
             (fresh.usage, SourceStatus::Ok { count }),

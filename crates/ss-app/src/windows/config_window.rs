@@ -121,6 +121,19 @@ fn build_server(form: &FormText, previous: &Server) -> Result<Server, FormError>
     })
 }
 
+/// 范围校验错误的提示文案（沿用 `error.*` 文案键）。
+fn range_error_message(error: ConfigError) -> String {
+    match error {
+        ConfigError::PortOutOfRange => t!("error.port_out_of_range").to_string(),
+        ConfigError::InvalidTimeout(max) => {
+            t!("error.timeout_too_large", max = max).to_string()
+        }
+        ConfigError::BlankPassword => t!("error.blank_password").to_string(),
+        ConfigError::BlankServer => t!("error.invalid_address").to_string(),
+        other => other.to_string(),
+    }
+}
+
 fn set_text(
     input: &Entity<InputState>,
     value: &str,
@@ -335,20 +348,17 @@ impl ConfigWindow {
         Ok(())
     }
 
-    /// 保存前的范围校验（对应 `Configuration.CheckServer`）。
-    fn validate_for_save(&self) -> Result<(), String> {
-        let server = &self.cfg.configs[self.selected];
-        config::check_port(server.server_port)
-            .and_then(|()| config::check_timeout(server.timeout, MAX_SERVER_TIMEOUT_SEC))
-            .map_err(|error| match error {
-                ConfigError::PortOutOfRange => t!("error.port_out_of_range").to_string(),
-                ConfigError::InvalidTimeout(max) => {
-                    t!("error.timeout_too_large", max = max).to_string()
-                }
-                ConfigError::BlankPassword => t!("error.blank_password").to_string(),
-                ConfigError::BlankServer => t!("error.invalid_address").to_string(),
-                other => other.to_string(),
-            })
+    /// 保存前校验全部服务器行的端口与超时范围（对应 `Configuration.CheckServer`）。
+    /// 未配置的行本来就过不了 `build_server`，这里只管端口与超时范围。
+    fn validate_all_servers(&self) -> Result<(), String> {
+        for server in &self.cfg.configs {
+            config::check_port(server.server_port)
+                .and_then(|()| config::check_timeout(server.timeout, MAX_SERVER_TIMEOUT_SEC))
+                .map_err(|error| {
+                    format!("{}: {}", server_label(server), range_error_message(error))
+                })?;
+        }
+        Ok(())
     }
 
     /// 把指定服务器载入表单并选中。
@@ -515,7 +525,7 @@ impl ConfigWindow {
         if !self.commit_or_alert(window, cx) {
             return false;
         }
-        if let Err(message) = self.validate_for_save() {
+        if let Err(message) = self.validate_all_servers() {
             self.alert(t!("config.operation_failed"), message, window, cx);
             return false;
         }
@@ -541,9 +551,11 @@ impl ConfigWindow {
         self.cfg.localPort = port;
         self.cfg.portableMode = self.portable_mode;
         self.cfg.shareOverLan = self.share_lan;
-        // 对应 SelectServerIndex：选中具体服务器即放弃负载策略
-        self.cfg.index = self.selected as i32;
-        self.cfg.strategy.clear();
+        // 单服模式下才把选中行记为当前服务器；处于负载策略时保存不改策略与
+        // 选中项（index 保持 -1），服务器列表的修改照常生效。
+        if self.cfg.strategy.is_empty() {
+            self.cfg.index = self.selected as i32;
+        }
 
         self.app.send(Command::SaveConfig(Box::new(self.cfg.clone())));
         self.dirty = false;

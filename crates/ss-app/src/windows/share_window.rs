@@ -14,6 +14,7 @@ use gpui_kit::prelude::*;
 use gpui_kit::*;
 use rust_i18n::t;
 
+use ss_core::config::Server;
 use ss_core::controller::AppHandle;
 
 use crate::bridge::AppModel;
@@ -23,7 +24,8 @@ const QR_DISPLAY_SIZE: f32 = 260.;
 
 pub struct ShareWindow {
     app: AppHandle,
-    selected_index: usize,
+    pub(crate) selected_index: usize,
+    selected_server: Option<Server>,
     pub(crate) cached_url: String,
     pub(crate) cached_qr: Option<Arc<RenderImage>>,
     list_scroll: ScrollHandle,
@@ -42,6 +44,7 @@ impl ShareWindow {
             .ok()
             .filter(|&i| i < cfg.configs.len())
             .unwrap_or(0);
+        let selected_server = cfg.configs.get(selected_index).cloned();
 
         let subscription = cx.observe(&model, |this, _, cx| {
             this.sync_qr();
@@ -51,6 +54,7 @@ impl ShareWindow {
         let mut window = Self {
             app,
             selected_index,
+            selected_server,
             cached_url: String::new(),
             cached_qr: None,
             list_scroll: ScrollHandle::new(),
@@ -64,12 +68,16 @@ impl ShareWindow {
         let cfg = self.app.snapshot();
         let url = if cfg.configs.is_empty() {
             self.selected_index = 0;
+            self.selected_server = None;
             String::new()
         } else {
-            if self.selected_index >= cfg.configs.len() {
-                self.selected_index = 0;
-            }
+            self.selected_index = locate_selected_server(
+                self.selected_server.as_ref(),
+                &cfg.configs,
+                self.selected_index,
+            );
             let server = &cfg.configs[self.selected_index];
+            self.selected_server = Some(server.clone());
             if server.is_unconfigured() {
                 String::new()
             } else {
@@ -89,7 +97,9 @@ impl ShareWindow {
     }
 
     fn select_server(&mut self, index: usize, cx: &mut Context<Self>) {
+        let cfg = self.app.snapshot();
         self.selected_index = index;
+        self.selected_server = cfg.configs.get(index).cloned();
         self.sync_qr();
         cx.notify();
     }
@@ -100,6 +110,32 @@ impl ShareWindow {
         }
         cx.write_to_clipboard(ClipboardItem::new_string(self.cached_url.clone()));
         window.push_notification(Notification::info(t!("share.copied").to_string()), cx);
+    }
+}
+
+/// 在最新服务器列表中重新定位先前选中的服务器（调用方保证 `!configs.is_empty()`）。
+///
+/// 依次按完全相等、`(server, server_port, group)` 身份匹配，均未命中时回退到
+/// 仍在范围内的 `fallback_index` 或 `0`。
+fn locate_selected_server(
+    target: Option<&Server>,
+    configs: &[Server],
+    fallback_index: usize,
+) -> usize {
+    if let Some(prev) = target {
+        if let Some(idx) = configs.iter().position(|s| s == prev) {
+            return idx;
+        }
+        if let Some(idx) = configs.iter().position(|s| {
+            s.server == prev.server && s.server_port == prev.server_port && s.group == prev.group
+        }) {
+            return idx;
+        }
+    }
+    if fallback_index < configs.len() {
+        fallback_index
+    } else {
+        0
     }
 }
 
@@ -244,5 +280,42 @@ impl Render for ShareWindow {
                             })),
                     ),
             )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::locate_selected_server;
+    use ss_core::config::Server;
+
+    fn make_server(host: &str, port: u16, group: &str, remarks: &str) -> Server {
+        Server {
+            server: host.into(),
+            server_port: port,
+            group: group.into(),
+            remarks: remarks.into(),
+            password: "pass".into(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn locate_selected_server_matches_exact_identity_and_fallback() {
+        let s1 = make_server("127.0.0.1", 8388, "g1", "n1");
+        let s2 = make_server("127.0.0.2", 8389, "g1", "n2");
+        let s2_edited = make_server("127.0.0.2", 8389, "g1", "n2-renamed");
+        let s2_other_group = make_server("127.0.0.2", 8389, "g2", "n2-g2");
+
+        // 1. 完全相等匹配
+        assert_eq!(locate_selected_server(Some(&s2), &[s2.clone(), s1.clone()], 1), 0);
+        // 2. 备注变更但 (server, server_port, group) 相同 → 身份回退匹配
+        assert_eq!(
+            locate_selected_server(Some(&s2), &[s1.clone(), s2_other_group, s2_edited], 0),
+            2
+        );
+        // 3. 目标已删除：fallback 越界回退 0
+        assert_eq!(locate_selected_server(Some(&s2), std::slice::from_ref(&s1), 1), 0);
+        // 4. 目标为 None：按有效 fallback 返回
+        assert_eq!(locate_selected_server(None, &[s1, s2], 1), 1);
     }
 }

@@ -18,7 +18,7 @@ use tokio::net::TcpListener;
 use tokio::sync::broadcast;
 
 /// 订阅里的服务器都指向回环 ss 服务端（这样选中订阅里的服务器后，经引擎的下载仍然通）：
-/// A 用 `127.0.0.1`，B 用回环别名 `127.0.0.2`（服务端绑在 0.0.0.0 上）——同一个服务端，
+/// A 用 `127.0.0.1`，B 用回环别名 `127.0.0.2`（服务端同时绑在这两个回环别名上）——同一个服务端，
 /// 但作为选中项标识（host:port）两者不同，也都不同于用户自己的服务器（`localhost`）。
 fn servers_json(ss_port: u16, remarks_a: &str, with_b: bool) -> String {
     let b = if with_b {
@@ -43,30 +43,35 @@ fn servers_json(ss_port: u16, remarks_a: &str, with_b: bool) -> String {
     )
 }
 
-/// 绑在 0.0.0.0 上的回环 ss 服务端：127.0.0.1 / 127.0.0.2 都能连到它。
-async fn start_ss_server_on_all_interfaces() -> u16 {
+/// 同时绑在 127.0.0.1 与 127.0.0.2 上的回环 ss 服务端：不绑通配地址，两个回环别名都能连到它。
+async fn start_ss_server_on_loopback_aliases() -> u16 {
     use shadowsocks::config::ServerConfig;
     use shadowsocks_service::config::{Config as SsConfig, ConfigType, ServerInstanceConfig};
 
-    let probe = TcpListener::bind((Ipv4Addr::UNSPECIFIED, 0)).await.unwrap();
+    let probe = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
     let port = probe.local_addr().unwrap().port();
     drop(probe);
-    let server = ServerConfig::new(
-        SocketAddr::from((Ipv4Addr::UNSPECIFIED, port)),
-        common::PASSWORD,
-        "aes-256-gcm".parse().unwrap(),
-    )
-    .unwrap();
+    let aliases = [Ipv4Addr::LOCALHOST, Ipv4Addr::new(127, 0, 0, 2)];
     let mut config = SsConfig::new(ConfigType::Server);
-    config.server.push(ServerInstanceConfig::with_server_config(server));
+    for ip in aliases {
+        let server = ServerConfig::new(
+            SocketAddr::from((ip, port)),
+            common::PASSWORD,
+            "aes-256-gcm".parse().unwrap(),
+        )
+        .unwrap();
+        config.server.push(ServerInstanceConfig::with_server_config(server));
+    }
     tokio::spawn(async move {
         if let Err(e) = shadowsocks_service::server::run(config).await {
             eprintln!("ss server exited: {e}");
         }
     });
-    for host in ["127.0.0.1", "127.0.0.2"] {
-        let addr: SocketAddr = format!("{host}:{port}").parse().unwrap();
-        tokio::time::timeout(Duration::from_secs(5), common::wait_port(addr)).await.unwrap();
+    for ip in aliases {
+        let addr = SocketAddr::from((ip, port));
+        tokio::time::timeout(Duration::from_secs(5), common::wait_port(addr))
+            .await
+            .unwrap();
     }
     port
 }
@@ -143,7 +148,7 @@ impl Env {
 }
 
 async fn start(sources: Vec<String>, auto_update_delay: Duration) -> Env {
-    let server = start_ss_server_on_all_interfaces().await;
+    let server = start_ss_server_on_loopback_aliases().await;
     let origin = start_subscription_origin(server).await;
     start_with_origin(server, origin, sources, auto_update_delay).await
 }
@@ -377,7 +382,7 @@ async fn failed_updates_are_reported_and_leave_the_servers_alone() {
 /// 对应 C# Program.cs：启动 10 秒后自动更新全部来源，失败只记日志（这里把延迟缩短）。
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn sources_are_updated_automatically_after_startup() {
-    let server = start_ss_server_on_all_interfaces().await;
+    let server = start_ss_server_on_loopback_aliases().await;
     let origin = start_subscription_origin(server).await;
     let url = format!("http://localhost:{}/sub", origin.port());
     let env = start_with_origin(

@@ -7,9 +7,10 @@
 //! 引擎（shadowsocks crate）使用 `log` 门面，通过 `tracing-log` 桥接进来。
 
 use std::collections::VecDeque;
+use std::ffi::OsString;
 use std::fs::{File, OpenOptions};
 use std::io::Write;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -78,17 +79,90 @@ impl LogBuffer {
     }
 }
 
-/// 追加写入文件的 writer。
+/// 单个日志文件大小上限（50 MB），超过后轮转为 `shadowsocks.log.1`。
+const MAX_LOG_FILE_BYTES: u64 = 50 * 1024 * 1024;
+
+struct LogFile {
+    path: PathBuf,
+    file: Option<File>,
+    written: u64,
+    max_bytes: u64,
+}
+
+impl LogFile {
+    fn write_line(&mut self, line: &str) {
+        if self.file.is_none() {
+            return;
+        }
+        let delta = (line.len() + 1) as u64;
+        if self.max_bytes > 0
+            && self.written > 0
+            && self.written.saturating_add(delta) > self.max_bytes
+        {
+            self.rotate();
+        }
+        if let Some(f) = self.file.as_mut() {
+            if writeln!(f, "{line}").is_ok() {
+                self.written = self.written.saturating_add(delta);
+            }
+        }
+    }
+
+    fn rotate(&mut self) {
+        // Windows 上必须先关闭当前句柄再重命名
+        self.file.take();
+        let backup = backup_path(&self.path);
+        let _ = std::fs::remove_file(&backup);
+        let _ = std::fs::rename(&self.path, &backup);
+        self.file = OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .open(&self.path)
+            .ok();
+        self.written = 0;
+    }
+}
+
+fn backup_path(path: &Path) -> PathBuf {
+    let mut os = OsString::from(path.as_os_str());
+    os.push(".1");
+    PathBuf::from(os)
+}
+
+/// 追加写入文件的 writer（超过上限时自动轮转，只保留一份 `.1` 备份）。
 struct LogWriter {
-    file: Mutex<Option<File>>,
+    inner: Mutex<LogFile>,
 }
 
 impl LogWriter {
+    fn open(path: PathBuf, max_bytes: u64) -> Self {
+        let file = OpenOptions::new().create(true).append(true).open(&path).ok();
+        let written = file
+            .as_ref()
+            .and_then(|f| f.metadata().ok())
+            .map(|m| m.len())
+            .unwrap_or(0);
+        Self {
+            inner: Mutex::new(LogFile {
+                path,
+                file,
+                written,
+                max_bytes,
+            }),
+        }
+    }
+
+    fn is_open(&self) -> bool {
+        self.inner
+            .lock()
+            .map(|guard| guard.file.is_some())
+            .unwrap_or(false)
+    }
+
     fn write_line(&self, line: &str) {
-        if let Ok(mut guard) = self.file.lock() {
-            if let Some(f) = guard.as_mut() {
-                let _ = writeln!(f, "{line}");
-            }
+        if let Ok(mut guard) = self.inner.lock() {
+            guard.write_line(line);
         }
     }
 }
@@ -230,16 +304,12 @@ pub fn init(dir: &Path, verbose: bool) -> Arc<LogBuffer> {
 
         // ss_win_temp/shadowsocks.log
         let log_dir = dir.join("ss_win_temp");
-        let file = std::fs::create_dir_all(&log_dir)
-            .ok()
-            .and_then(|_| {
-                OpenOptions::new()
-                    .create(true)
-                    .append(true)
-                    .open(log_dir.join("shadowsocks.log"))
-                    .ok()
-            });
-        if file.is_none() {
+        let _ = std::fs::create_dir_all(&log_dir);
+        let writer = Arc::new(LogWriter::open(
+            log_dir.join("shadowsocks.log"),
+            MAX_LOG_FILE_BYTES,
+        ));
+        if !writer.is_open() {
             // 目录不可用时仅保留内存缓冲；这条提示本身也只能进缓冲
             buffer.push(LogEntry {
                 time: String::new(),
@@ -251,9 +321,7 @@ pub fn init(dir: &Path, verbose: bool) -> Arc<LogBuffer> {
 
         let layer = MemoryLayer {
             buffer: buffer.clone(),
-            writer: Arc::new(LogWriter {
-                file: Mutex::new(file),
-            }),
+            writer,
         };
 
         // 过滤器放在 reload 层里，运行时可切换级别
@@ -337,5 +405,39 @@ mod tests {
     #[test]
     fn set_verbose_without_init_is_harmless() {
         set_verbose(true);
+    }
+
+    #[test]
+    fn log_writer_rotates_and_keeps_single_backup() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let log_path = dir.path().join("shadowsocks.log");
+        let backup = dir.path().join("shadowsocks.log.1");
+        let writer = LogWriter::open(log_path.clone(), 48);
+
+        // 每行 20 字节（含换行 21 字节）：前两行共 42 字节，第三行触发第一次轮转
+        writer.write_line("line-01-aaaaaaaaaaaa");
+        writer.write_line("line-02-bbbbbbbbbbbb");
+        writer.write_line("line-03-cccccccccccc");
+
+        assert!(backup.exists());
+        let bak1 = std::fs::read_to_string(&backup).expect("read backup 1");
+        let cur1 = std::fs::read_to_string(&log_path).expect("read current 1");
+        assert!(bak1.contains("line-01-aaaaaaaaaaaa"));
+        assert!(cur1.contains("line-03-cccccccccccc"));
+
+        // 再写两行触发第二次轮转，旧备份被覆盖且不产生 .2
+        writer.write_line("line-04-dddddddddddd");
+        writer.write_line("line-05-eeeeeeeeeeee");
+
+        let bak2 = std::fs::read_to_string(&backup).expect("read backup 2");
+        assert!(!bak2.contains("line-01-aaaaaaaaaaaa"));
+        assert!(bak2.contains("line-03-cccccccccccc"));
+
+        let mut names: Vec<String> = std::fs::read_dir(dir.path())
+            .expect("read_dir")
+            .map(|e| e.expect("entry").file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        assert_eq!(names, vec!["shadowsocks.log", "shadowsocks.log.1"]);
     }
 }

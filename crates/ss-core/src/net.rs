@@ -130,6 +130,21 @@ impl Fetcher {
     }
 }
 
+/// 只保留协议与主机（含显式端口），丢弃 userinfo、path、query、fragment，用于日志脱敏。
+/// 解析失败或无主机名时返回 `<invalid url>`，不回显原始字符串。
+pub fn redact_url(raw: &str) -> String {
+    let Ok(parsed) = Url::parse(raw.trim()) else {
+        return "<invalid url>".to_string();
+    };
+    let Some(host) = parsed.host_str() else {
+        return "<invalid url>".to_string();
+    };
+    match parsed.port() {
+        Some(port) => format!("{}://{host}:{port}", parsed.scheme()),
+        None => format!("{}://{host}", parsed.scheme()),
+    }
+}
+
 /// 只接受 http(s) 地址；订阅与更新都以此为前提。
 fn check_url(url: &str) -> Result<(), FetchError> {
     let invalid = |reason| FetchError::InvalidUrl(url.to_string(), reason);
@@ -228,6 +243,23 @@ mod tests {
             Fetcher::new(&cfg, None).user_agent(),
             format!("ShadowsocksWindows/{}", crate::CONFIG_VERSION)
         );
+    }
+
+    #[test]
+    fn redact_url_keeps_only_scheme_and_host() {
+        assert_eq!(
+            redact_url("https://user:pass@sub.example.com/api/v1?token=secret#frag"),
+            "https://sub.example.com"
+        );
+        assert_eq!(
+            redact_url("http://127.0.0.1:8080/sub?k=1"),
+            "http://127.0.0.1:8080"
+        );
+        assert_eq!(
+            redact_url("http://[::1]:8080/sub?k=1"),
+            "http://[::1]:8080"
+        );
+        assert_eq!(redact_url("not a url with secret=123"), "<invalid url>");
     }
 
     // User-Agent 实际发出的值、重定向、超时与体积上限：见 tests/fetcher.rs 的回环测试
