@@ -69,42 +69,6 @@ async fn start_loopback(method: &str) -> Loopback {
     }
 }
 
-/// 读到 SOCKS5 应答的绑定地址末尾。
-async fn skip_bound_address(stream: &mut TcpStream, kind: u8) {
-    let skip = match kind {
-        0x01 => 4 + 2,
-        0x04 => 16 + 2,
-        0x03 => {
-            let mut len = [0u8; 1];
-            stream.read_exact(&mut len).await.unwrap();
-            len[0] as usize + 2
-        }
-        other => panic!("unknown address type {other}"),
-    };
-    let mut rest = vec![0u8; skip];
-    stream.read_exact(&mut rest).await.unwrap();
-}
-
-/// 建立一条经本地 SOCKS5 到 `host:port` 的 TCP 连接（地址以域名类型送出，由远端解析）。
-async fn socks5_connect(proxy: SocketAddr, host: &str, port: u16) -> TcpStream {
-    let mut stream = TcpStream::connect(proxy).await.unwrap();
-    stream.write_all(&[0x05, 0x01, 0x00]).await.unwrap();
-    let mut reply = [0u8; 2];
-    stream.read_exact(&mut reply).await.unwrap();
-    assert_eq!(reply, [0x05, 0x00], "socks5 greeting");
-
-    let host = host.as_bytes();
-    let mut request = vec![0x05, 0x01, 0x00, 0x03, host.len() as u8];
-    request.extend_from_slice(host);
-    request.extend_from_slice(&port.to_be_bytes());
-    stream.write_all(&request).await.unwrap();
-    let mut head = [0u8; 4];
-    stream.read_exact(&mut head).await.unwrap();
-    assert_eq!(head[1], 0x00, "socks5 CONNECT reply {}", head[1]);
-    skip_bound_address(&mut stream, head[3]).await;
-    stream
-}
-
 async fn read_http_head(stream: &mut TcpStream) -> Vec<u8> {
     let mut head = Vec::new();
     let mut byte = [0u8; 1];
@@ -119,7 +83,7 @@ async fn read_http_head(stream: &mut TcpStream) -> Vec<u8> {
 async fn tcp_relay_roundtrip_for_every_aead_method() {
     for method in SUPPORTED_METHODS.iter().filter(|m| **m != "plain") {
         let mut env = start_loopback(method).await;
-        let mut stream = socks5_connect(env.proxy, "localhost", env.tcp_origin.port()).await;
+        let mut stream = common::socks5_connect(env.proxy, "localhost", env.tcp_origin.port()).await;
         stream.write_all(ECHO_TEXT).await.unwrap();
         let mut echoed = vec![0u8; ECHO_TEXT.len()];
         stream.read_exact(&mut echoed).await.unwrap();

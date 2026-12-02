@@ -13,7 +13,7 @@ use std::time::Duration;
 
 use tokio::sync::{broadcast, mpsc, watch};
 
-use crate::config::{GuiConfig, LogViewerConfig, Server};
+use crate::config::{ForwardProxyConfig, GuiConfig, LogViewerConfig, Server};
 use crate::logging::LogBuffer;
 use crate::net::{FetchError, Fetcher, SUBSCRIPTION_MAX_BYTES};
 use crate::pac::{self, PacServer};
@@ -57,6 +57,8 @@ pub enum Command {
     SaveOnlineConfigSource(Vec<String>),
     /// 移除一个订阅来源及其服务器（对应 C# `RemoveOnlineConfig`）
     RemoveOnlineConfig(String),
+    /// 保存正向代理设置（对应 C# `SaveProxy`）：重启引擎后生效
+    SaveForwardProxy(ForwardProxyConfig),
     /// 日志窗口偏好（置顶/换行）持久化，对应 `SaveLogViewerConfig`
     SaveLogViewerConfig(LogViewerConfig),
     /// 配置窗口首次关闭：首次运行引导结束
@@ -476,6 +478,13 @@ impl CoreController {
                     self.reload_or_report().await;
                 }
                 self.publish_online_sources();
+                self.save_and_publish().await;
+            }
+            Command::SaveForwardProxy(proxy) => {
+                let mut proxy = proxy;
+                proxy.check_config();
+                self.cfg.proxy = proxy;
+                self.reload_or_report().await;
                 self.save_and_publish().await;
             }
             Command::Quit => {

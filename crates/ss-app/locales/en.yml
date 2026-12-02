@@ -12,6 +12,7 @@ tray.servers: Servers
 tray.edit_servers: Edit Servers...
 tray.import_clipboard: Import URL from Clipboard...
 tray.pac_menu: PAC
+tray.forward_proxy: Forward Proxy...
 tray.online_config: Online Config...
 tray.local_pac: Local PAC
 tray.online_pac: Online PAC
@@ -73,6 +74,7 @@ dialog.app_name: Shadowsocks
 dialog.ok: OK
 dialog.cancel: Cancel
 dialog.apply: Apply
+dialog.save: Save
 dialog.error_title: Shadowsocks Error
 dialog.already_running_title: Shadowsocks is already running
 dialog.already_running_body: "Find Shadowsocks icon in your notify tray.\nIf you want to start multiple Shadowsocks, make a copy in another directory."
@@ -112,6 +114,21 @@ online.update_success: Successfully updated the selected source!
 online.update_failure: "Update failed. See the logs for more information.\n%{message}"
 online.update_all_success: Successfully updated all sources!
 online.update_all_failure: "The following sources failed to update:\n%{urls}"
+
+# ---- 正向代理设置窗口 ----
+forward.title: Forward Proxy
+forward.no_proxy: No proxy
+forward.socks5: SOCKS5
+forward.http: HTTP
+forward.address: Address
+forward.port: Port
+forward.username: Username
+forward.password: Password
+forward.udp_hint: UDP traffic does not go through an HTTP forward proxy.
+forward.plugin_hint: "The current server uses a plugin; the forward proxy does not apply to it."
+forward.address_required: Address can't be empty or whitespaces.
+forward.port_range: Port is out of range (0, 65535].
+forward.auth_pair: You must provide both username and password.
 
 # ---- 错误（由 ss-core 的结构化错误翻译而来） ----
 error.port_in_use: "Port %{port} already in use"

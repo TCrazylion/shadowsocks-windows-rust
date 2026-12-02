@@ -12,6 +12,7 @@ tray.servers: 服务器
 tray.edit_servers: 编辑服务器...
 tray.import_clipboard: 从剪贴板导入URL...
 tray.pac_menu: PAC
+tray.forward_proxy: 正向代理设置...
 tray.online_config: 在线配置...
 tray.local_pac: 使用本地 PAC
 tray.online_pac: 使用在线 PAC
@@ -73,6 +74,7 @@ dialog.app_name: Shadowsocks
 dialog.ok: 确定
 dialog.cancel: 取消
 dialog.apply: 应用
+dialog.save: 保存
 dialog.error_title: Shadowsocks 错误
 dialog.already_running_title: Shadowsocks 已经在运行
 dialog.already_running_body: "请在通知区域寻找 Shadowsocks 图标。\n如果想要启动多个 Shadowsocks，请把它复制到别的目录。"
@@ -112,6 +114,21 @@ online.update_success: 成功更新选定来源！
 online.update_failure: "更新失败，请查看日志获取更多信息。\n%{message}"
 online.update_all_success: 成功更新所有来源！
 online.update_all_failure: "下列来源更新失败:\n%{urls}"
+
+# ---- 正向代理设置窗口 ----
+forward.title: 正向代理设置
+forward.no_proxy: 不使用代理
+forward.socks5: SOCKS5
+forward.http: HTTP
+forward.address: 地址
+forward.port: 端口
+forward.username: 用户名
+forward.password: 密码
+forward.udp_hint: 选择 HTTP 时，UDP 不经过正向代理。
+forward.plugin_hint: 当前服务器配置了插件，正向代理设置对它不生效。
+forward.address_required: 地址不能为空。
+forward.port_range: 端口超出范围 (0, 65535]。
+forward.auth_pair: 用户名与密码必须同时填写。
 
 # ---- 错误（由 ss-core 的结构化错误翻译而来） ----
 error.port_in_use: "端口 %{port} 已被占用"

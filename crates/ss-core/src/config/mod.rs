@@ -95,8 +95,19 @@ pub struct HotkeyConfig {
     pub RegHotkeysAtStartup: bool,
 }
 
+/// 正向代理设置无效的原因（对应 C# `ForwardProxyViewModel` 的校验规则，文案由界面层翻译）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum ForwardProxyError {
+    #[error("proxy address is blank")]
+    BlankAddress,
+    #[error("proxy port is out of range (0, 65535]")]
+    PortOutOfRange,
+    #[error("username and password must be provided together")]
+    IncompleteAuth,
+}
+
 /// 对应 `Model/ForwardProxyConfig.cs`。`proxyType`: 0 = SOCKS5, 1 = HTTP。
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ForwardProxyConfig {
     pub useProxy: bool,
@@ -113,6 +124,42 @@ pub struct ForwardProxyConfig {
     pub authUser: String,
     #[serde(deserialize_with = "deserialize_string_lenient")]
     pub authPwd: String,
+}
+
+impl ForwardProxyConfig {
+    pub const PROXY_SOCKS5: u8 = 0;
+    pub const PROXY_HTTP: u8 = 1;
+
+    /// 对应 C# `CheckConfig()`：`proxyType` 越界时回到 SOCKS5。
+    pub fn check_config(&mut self) {
+        if self.proxyType > Self::PROXY_HTTP {
+            self.proxyType = Self::PROXY_SOCKS5;
+        }
+    }
+
+    /// 对应 C# `ForwardProxyViewModel` 的校验：启用时地址非空、端口在 (0, 65535]、
+    /// 用户名与密码必须同时提供。`proxyTimeout` 不校验——引擎没有对应的旋钮，
+    /// 这个字段只为配置兼容而保留（见 README 的已知限制）。
+    pub fn validate(&self) -> Result<(), ForwardProxyError> {
+        if !self.useProxy {
+            return Ok(());
+        }
+        if self.proxyServer.trim().is_empty() {
+            return Err(ForwardProxyError::BlankAddress);
+        }
+        if self.proxyPort == 0 {
+            return Err(ForwardProxyError::PortOutOfRange);
+        }
+        if self.authUser.trim().is_empty() != self.authPwd.is_empty() {
+            return Err(ForwardProxyError::IncompleteAuth);
+        }
+        Ok(())
+    }
+
+    /// 是否要带认证：用户名与密码都有才算。C# 的窗口从不设置 `useAuth`，这里不依赖它。
+    pub fn has_auth(&self) -> bool {
+        !self.authUser.trim().is_empty() && !self.authPwd.is_empty()
+    }
 }
 
 impl Default for ForwardProxyConfig {
@@ -325,6 +372,8 @@ impl GuiConfig {
         if self.index < 0 {
             self.index = 0;
         }
+        // 对应 C# Process 里的 config.proxy.CheckConfig()
+        self.proxy.check_config();
         // 端口缺失/损坏（null → 0）时回到默认值；PAC 端口不得与主端口相同
         if self.localPort == 0 {
             self.localPort = 1080;
@@ -625,6 +674,66 @@ mod tests {
         let reloaded = GuiConfig::load(dir.path());
         assert_eq!(reloaded.version, crate::CONFIG_VERSION);
         assert!(!reloaded.version.contains('/'));
+    }
+
+    /// 正向代理：越界的 proxyType 回到 SOCKS5；启用时的校验规则同 C# 的窗口。
+    #[test]
+    fn forward_proxy_is_normalized_and_validated() {
+        let mut cfg = GuiConfig {
+            proxy: ForwardProxyConfig {
+                useProxy: true,
+                proxyType: 7,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        cfg.process();
+        assert_eq!(cfg.proxy.proxyType, ForwardProxyConfig::PROXY_SOCKS5);
+        assert_eq!(cfg.proxy.validate(), Err(ForwardProxyError::BlankAddress));
+
+        let valid = ForwardProxyConfig {
+            useProxy: true,
+            proxyType: ForwardProxyConfig::PROXY_HTTP,
+            proxyServer: " 127.0.0.1 ".into(),
+            proxyPort: 8080,
+            ..Default::default()
+        };
+        assert_eq!(valid.validate(), Ok(()));
+        assert!(!valid.has_auth());
+
+        let no_port = ForwardProxyConfig {
+            proxyServer: "p".into(),
+            useProxy: true,
+            ..Default::default()
+        };
+        assert_eq!(no_port.validate(), Err(ForwardProxyError::PortOutOfRange));
+
+        for (user, pass) in [("u", ""), ("  ", "secret")] {
+            let partial = ForwardProxyConfig {
+                useProxy: true,
+                proxyServer: "p".into(),
+                proxyPort: 1,
+                authUser: user.into(),
+                authPwd: pass.into(),
+                ..Default::default()
+            };
+            assert_eq!(partial.validate(), Err(ForwardProxyError::IncompleteAuth), "{user:?}/{pass:?}");
+            assert!(!partial.has_auth());
+        }
+        let authed = ForwardProxyConfig {
+            useProxy: true,
+            proxyServer: "p".into(),
+            proxyPort: 1,
+            authUser: "u".into(),
+            authPwd: "secret".into(),
+            ..Default::default()
+        };
+        assert_eq!(authed.validate(), Ok(()));
+        assert!(authed.has_auth());
+
+        // 未启用：怎么填都不算错
+        let off = ForwardProxyConfig::default();
+        assert_eq!(off.validate(), Ok(()));
     }
 
     /// 在线 PAC 只在开关打开且地址非空时生效，否则回到本地 PAC。

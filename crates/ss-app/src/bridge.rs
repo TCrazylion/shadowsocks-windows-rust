@@ -22,8 +22,8 @@ use ss_core::controller::{AppHandle, Command, Event, OnlineConfigError};
 
 use crate::i18n;
 use crate::windows::{
-    config_window::ConfigWindow, log_window::LogWindow,
-    online_config_window::OnlineConfigWindow,
+    config_window::ConfigWindow, forward_proxy_window::ForwardProxyWindow,
+    log_window::LogWindow, online_config_window::OnlineConfigWindow,
 };
 
 /// 托盘线程发往 GPUI 主线程的命令。
@@ -40,6 +40,8 @@ pub enum UiCommand {
     EditOnlinePacUrl { enable_after: bool },
     /// 打开"在线配置"窗口
     OpenOnlineConfigWindow,
+    /// 打开"正向代理设置"窗口
+    OpenForwardProxyWindow,
 }
 
 static UI_TX: OnceLock<mpsc::UnboundedSender<UiCommand>> = OnceLock::new();
@@ -63,6 +65,7 @@ pub enum WindowKind {
     Config,
     Log,
     OnlineConfig,
+    ForwardProxy,
 }
 
 /// 全局应用模型（GPUI Entity）。
@@ -72,6 +75,7 @@ pub struct AppModel {
     pub config_window: Option<AnyWindowHandle>,
     pub log_window: Option<AnyWindowHandle>,
     pub online_config_window: Option<AnyWindowHandle>,
+    pub forward_proxy_window: Option<AnyWindowHandle>,
     /// 监听窗口关闭；Subscription 被 drop 即取消，必须一直持有
     _on_window_closed: Subscription,
 }
@@ -94,6 +98,7 @@ impl AppModel {
             config_window: None,
             log_window: None,
             online_config_window: None,
+            forward_proxy_window: None,
             _on_window_closed: on_window_closed,
         }
     }
@@ -103,6 +108,7 @@ impl AppModel {
             WindowKind::Config => self.config_window,
             WindowKind::Log => self.log_window,
             WindowKind::OnlineConfig => self.online_config_window,
+            WindowKind::ForwardProxy => self.forward_proxy_window,
         }
     }
 
@@ -111,6 +117,7 @@ impl AppModel {
             WindowKind::Config => self.config_window = handle,
             WindowKind::Log => self.log_window = handle,
             WindowKind::OnlineConfig => self.online_config_window = handle,
+            WindowKind::ForwardProxy => self.forward_proxy_window = handle,
         }
     }
 
@@ -129,6 +136,9 @@ impl AppModel {
         }
         if is(&self.online_config_window) {
             self.online_config_window = None;
+        }
+        if is(&self.forward_proxy_window) {
+            self.forward_proxy_window = None;
         }
     }
 }
@@ -190,6 +200,9 @@ pub fn init(cx: &mut App, app: AppHandle, startup_error: Option<ss_core::control
                 }
                 UiCommand::OpenOnlineConfigWindow => {
                     open_online_config_window(cx);
+                }
+                UiCommand::OpenForwardProxyWindow => {
+                    open_forward_proxy_window(cx);
                 }
             });
         }
@@ -272,6 +285,17 @@ pub(crate) fn open_config_window(cx: &mut App) -> Option<AnyWindowHandle> {
         WindowKind::Config,
         config_window_options(),
         |app, model, window, cx| cx.new(|cx| ConfigWindow::new(app, model, window, cx)),
+    )
+}
+
+pub(crate) fn open_forward_proxy_window(cx: &mut App) -> Option<AnyWindowHandle> {
+    open_window(
+        cx,
+        WindowKind::ForwardProxy,
+        forward_proxy_window_options(),
+        |app, model, window, cx| {
+            cx.new(|cx| ForwardProxyWindow::new(app, model, window, cx))
+        },
     )
 }
 
@@ -626,6 +650,21 @@ pub fn config_window_options() -> WindowOptions {
         window_min_size: Some(size(px(760.), px(520.))),
         titlebar: Some(TitlebarOptions {
             title: Some(t!("config.title").to_string().into()),
+            ..TitleBar::title_bar_options()
+        }),
+        ..TitleBar::window_options()
+    }
+}
+
+pub fn forward_proxy_window_options() -> WindowOptions {
+    WindowOptions {
+        window_bounds: Some(WindowBounds::Windowed(Bounds {
+            origin: point(px(460.), px(220.)),
+            size: size(px(520.), px(460.)),
+        })),
+        window_min_size: Some(size(px(460.), px(360.))),
+        titlebar: Some(TitlebarOptions {
+            title: Some(t!("forward.title").to_string().into()),
             ..TitleBar::title_bar_options()
         }),
         ..TitleBar::window_options()
