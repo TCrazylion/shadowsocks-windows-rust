@@ -191,3 +191,22 @@ async fn engine_restarts_on_the_same_port_and_reports_port_in_use() {
     );
     drop(hogger);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn flow_stat_increases_after_proxied_transfer() {
+    let mut env = start_loopback("aes-256-gcm").await;
+    let (tx0, rx0) = env.engine.flow_totals();
+
+    let mut stream = common::socks5_connect(env.proxy, "localhost", env.tcp_origin.port()).await;
+    stream.write_all(ECHO_TEXT).await.unwrap();
+    let mut echoed = vec![0u8; ECHO_TEXT.len()];
+    stream.read_exact(&mut echoed).await.unwrap();
+    assert_eq!(echoed, ECHO_TEXT);
+
+    let (tx1, rx1) = env.engine.flow_totals();
+    let payload_len = ECHO_TEXT.len() as u64;
+    assert!(tx1 >= tx0 + payload_len, "tx did not grow: {tx0} -> {tx1}");
+    assert!(rx1 >= rx0 + payload_len, "rx did not grow: {rx0} -> {rx1}");
+
+    env.engine.stop().await;
+}
