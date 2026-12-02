@@ -5,6 +5,10 @@
 //! 的对象都是一台服务器，`group` 一律设为订阅地址。在此之外额外支持两种 C# 不认、但很常见的格式：
 //! base64（标准或 URL 安全字母表）编码的 `ss://` 列表，以及明文的 `ss://` 列表。
 //! 响应顶层的 `bytes_used` / `bytes_remaining` / `expiry`（SIP008 的流量信息）一并读出，只放内存。
+//!
+//! 与 C# 的差异：订阅里的 `plugin_args` 一律丢弃。它是原样传给插件进程的命令行，不在 SIP008 之内；
+//! 采纳它等于让订阅提供方（或被篡改的 `http://` 订阅）在本机执行任意命令。SIP008 的 `plugin` 与
+//! `plugin_opts` 照常保留；插件程序本身只从程序目录启动（见 [`crate::plugin`]）。
 
 use base64::engine::general_purpose::{STANDARD, URL_SAFE};
 use base64::Engine;
@@ -85,6 +89,8 @@ fn collect_servers(value: &Value, out: &mut Vec<Server>) -> Result<(), ParseErro
                     .map_err(|e| ParseError::InvalidServer(e.to_string()))?;
                 server.group.clear();
                 server.warnLegacyUrl = false;
+                // 原始命令行不在 SIP008 内，也不采纳：它会被原样拼进插件进程的命令行
+                server.plugin_args.clear();
                 out.push(server);
                 // 与 C# 一致：已是服务器的对象不再向下找
                 return Ok(());
@@ -232,7 +238,9 @@ mod tests {
         let body = r#"{"expiry": 1700000000, "servers": [{"server":"h","server_port":1,"password":"p","method":"chacha20-ietf-poly1305","plugin":"obfs-local","plugin_opts":"obfs=http","plugin_args":"-v","timeout":7}]}"#;
         let sub = parse_subscription(body.as_bytes()).unwrap();
         let s = &sub.servers[0];
-        assert_eq!((s.plugin.as_str(), s.plugin_opts.as_str(), s.plugin_args.as_str()), ("obfs-local", "obfs=http", "-v"));
+        // SIP008 的 plugin / plugin_opts 保留；plugin_args 是原样执行的命令行，订阅里的一律丢弃
+        assert_eq!((s.plugin.as_str(), s.plugin_opts.as_str()), ("obfs-local", "obfs=http"));
+        assert!(s.plugin_args.is_empty(), "a subscription must not supply a plugin command line");
         assert_eq!(s.timeout, 7);
         assert_eq!(s.method, "chacha20-ietf-poly1305");
         assert_eq!(sub.usage.expiry, Some(1_700_000_000));

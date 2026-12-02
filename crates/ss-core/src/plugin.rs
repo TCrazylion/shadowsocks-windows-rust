@@ -6,9 +6,13 @@
 //!
 //! 与引擎 crate 内置的插件启动不同：我们完全自管进程生命周期，引擎侧只看到
 //! 一个指向插件本地端点的"服务器"，这与 C# 客户端的拓扑完全一致。
+//!
+//! 插件程序只从程序目录启动：`plugin` 必须是纯文件名（可省略 `.exe`），不从 `PATH` 或绝对路径
+//! 查找。这个字段可能来自订阅，放开查找等于让订阅提供方指定本机上的任意程序。
 
 use std::collections::HashMap;
 use std::io;
+use std::path::{Path, PathBuf};
 use std::net::{Ipv4Addr, SocketAddr, TcpListener};
 use std::process::{Child, Command};
 
@@ -195,7 +199,7 @@ impl PluginManager {
         // （与 C# ExpandEnvironmentVariables 一致）
         let args = expand_env_vars(server.plugin_args.trim(), &env);
 
-        let mut cmd = Command::new(&server.plugin);
+        let mut cmd = Command::new(resolve_plugin_program(&crate::working_dir(), &server.plugin)?);
         #[cfg(windows)]
         {
             use std::os::windows::process::CommandExt;
@@ -282,6 +286,35 @@ impl Drop for PluginManager {
     }
 }
 
+/// 把配置里的 `plugin` 解析为程序目录下的可执行文件。
+///
+/// 只接受纯文件名：不含路径分隔符与盘符，也不是 `.` / `..`；程序必须就在程序目录里
+/// （可省略 `.exe` 后缀）。不从 `PATH` 或绝对路径查找——`plugin` 可能来自订阅，
+/// 放开查找等于让订阅提供方指定本机上的任意程序。
+fn resolve_plugin_program(dir: &Path, plugin: &str) -> Result<PathBuf, PluginError> {
+    let not_found = || PluginError::NotFound {
+        plugin: plugin.to_string(),
+    };
+    let name = plugin.trim();
+    let is_bare_name = !name.is_empty()
+        && name != "."
+        && name != ".."
+        && !name.contains(['\\', '/', ':']);
+    if !is_bare_name {
+        tracing::warn!("plugin {plugin:?} is not a plain file name; it must sit in the program directory");
+        return Err(not_found());
+    }
+    let exact = dir.join(name);
+    if exact.is_file() {
+        return Ok(exact);
+    }
+    let with_exe = dir.join(format!("{name}.exe"));
+    if with_exe.is_file() {
+        return Ok(with_exe);
+    }
+    Err(not_found())
+}
+
 /// 对应 C# `GetNextFreeTcpPort`：绑定 port 0 后读取实际端口。
 fn free_tcp_port() -> io::Result<u16> {
     let l = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
@@ -317,5 +350,33 @@ mod tests {
         // 引号不被改写（由插件进程自己解析）
         let quoted = expand_env_vars("\"C:\\Program Files\\p\\c.json\" -v", &custom);
         assert_eq!(quoted, "\"C:\\Program Files\\p\\c.json\" -v");
+    }
+
+    /// 插件只能是程序目录里的纯文件名：不从 PATH、绝对路径或 UNC 路径查找。
+    #[test]
+    fn plugin_program_must_be_a_file_in_the_program_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("obfs-local.exe"), b"MZ").unwrap();
+        let found = resolve_plugin_program(dir.path(), "obfs-local").unwrap();
+        assert_eq!(found, dir.path().join("obfs-local.exe"), ".exe may be omitted");
+        assert_eq!(resolve_plugin_program(dir.path(), "obfs-local.exe").unwrap(), found);
+
+        // cmd 在 PATH 上，其余是路径写法：一律按找不到处理
+        for plugin in [
+            "cmd",
+            r"C:\Windows\System32\cmd.exe",
+            r"\\host\share\p.exe",
+            r"..\p.exe",
+            ".",
+            "",
+        ] {
+            assert!(
+                matches!(
+                    resolve_plugin_program(dir.path(), plugin),
+                    Err(PluginError::NotFound { .. })
+                ),
+                "{plugin:?} must not resolve"
+            );
+        }
     }
 }
