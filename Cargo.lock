@@ -7839,7 +7839,7 @@ dependencies = [
 
 [[package]]
 name = "ss-app"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "chrono",
@@ -7862,7 +7862,7 @@ dependencies = [
 
 [[package]]
 name = "ss-core"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "aws-lc-sys",
