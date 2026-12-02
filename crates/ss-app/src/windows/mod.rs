@@ -7,3 +7,4 @@ pub mod hotkey_window;
 pub mod log_window;
 pub mod online_config_window;
 pub mod share_window;
+pub mod update_window;

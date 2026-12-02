@@ -25,6 +25,7 @@ tray.copy_local_pac_url: 复制本地 PAC 网址
 tray.secure_local_pac: 安全本地 PAC
 tray.edit_local_pac_file: 编辑本地 PAC 文件...
 tray.edit_user_rule_file: 编辑用户规则文件...
+tray.regen_pac_on_update: 更新时重新生成 PAC
 tray.allow_lan: 允许其他设备连入
 tray.auto_start: 开机启动
 tray.associate_ss_links: "关联 ss:// 链接"
@@ -32,6 +33,10 @@ tray.edit_hotkeys: 编辑快捷键...
 tray.show_logs: 显示日志...
 tray.verbose_logging: 详细记录日志
 tray.show_plugin_output: 显示插件输出
+tray.updates_menu: 更新...
+tray.check_update: 检查更新
+tray.auto_check_update: 启动时检查更新
+tray.check_prerelease: 检查测试版更新
 tray.quit: 退出
 tray.more_servers: "...超过 %{max} 个（共 %{total} 个）"
 tray.tooltip_running: "正在运行：端口 %{port}"
@@ -199,3 +204,18 @@ error.fetch_other: "下载失败: %{message}"
 error.sub_not_json: 响应既不是 JSON 也不是 base64 的 ss:// 列表
 error.sub_invalid_server: "某台服务器的字段无效: %{message}"
 error.sub_empty: 响应里没有服务器
+error.update_disabled: 未启用更新检查
+error.update_bad_feed: "发布源格式无效: %{message}"
+error.update_no_zip_asset: 此版本未提供 .zip 安装包
+error.update_download_failed: "下载更新失败: %{message}"
+
+# ---- 更新提示窗口 ----
+update.title: 软件更新
+update.new_version_heading: "发现新版本 %{version}"
+update.no_release_notes: 暂无更新说明。
+update.no_zip_asset: 此版本未提供 .zip 安装包。
+update.action_update: 更新
+update.downloading: 下载中...
+update.action_skip: 跳过此版本
+update.action_later: 暂不
+update.up_to_date: 当前已是最新版本。

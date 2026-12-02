@@ -14,12 +14,12 @@
 use rust_i18n::t;
 
 use ss_core::config::{ForwardProxyError, Server};
-use ss_core::controller::AppError;
-use ss_core::controller::OnlineConfigError;
+use ss_core::controller::{AppError, OnlineConfigError, UpdateDownloadError};
 use ss_core::net::FetchError;
 use ss_core::plugin::PluginError;
 use ss_core::ssengine::EngineStartError;
 use ss_core::subscription::ParseError;
+use ss_core::update::UpdateCheckError;
 
 /// 内置语言。
 pub const LOCALES: &[&str] = &["en", "zh-CN"];
@@ -230,6 +230,39 @@ pub fn online_config_error_message(error: &OnlineConfigError, locale: &str) -> S
             }
             ParseError::Empty => t!("error.sub_empty", locale = locale).to_string(),
         },
+    }
+}
+
+/// 更新检查失败的原因（当前语言）。
+pub fn update_check_error_message(error: &UpdateCheckError) -> String {
+    update_check_error_message_in(error, &rust_i18n::locale())
+}
+
+/// 更新检查失败的原因，显式指定语言（测试用）。
+pub fn update_check_error_message_in(error: &UpdateCheckError, locale: &str) -> String {
+    match error {
+        UpdateCheckError::Disabled => t!("error.update_disabled", locale = locale).to_string(),
+        UpdateCheckError::Fetch(err) => fetch_error_message_in(err, locale),
+        UpdateCheckError::BadFeed(message) => {
+            t!("error.update_bad_feed", locale = locale, message = message).to_string()
+        }
+    }
+}
+
+/// 更新附件下载失败的原因（当前语言）。
+pub fn update_download_error_message(error: &UpdateDownloadError) -> String {
+    update_download_error_message_in(error, &rust_i18n::locale())
+}
+
+/// 更新附件下载失败的原因，显式指定语言（测试用）。
+pub fn update_download_error_message_in(error: &UpdateDownloadError, locale: &str) -> String {
+    match error {
+        UpdateDownloadError::NoZipAsset => {
+            t!("error.update_no_zip_asset", locale = locale).to_string()
+        }
+        UpdateDownloadError::Failed(message) => {
+            t!("error.update_download_failed", locale = locale, message = message).to_string()
+        }
     }
 }
 
@@ -466,10 +499,36 @@ mod tests {
             // online 是在线配置窗口（WP4），forward 是正向代理设置窗口（WP5）
             let group = key.split('.').next().unwrap_or_default();
             assert!(
-                ["tray", "config", "log", "dialog", "error", "online", "forward", "hotkey", "share"]
-                    .contains(&group),
-                "{key} is not under tray/config/log/dialog/error/online/forward/hotkey/share"
+                [
+                    "tray", "config", "log", "dialog", "error", "online", "forward", "hotkey",
+                    "share", "update",
+                ]
+                .contains(&group),
+                "{key} is not under tray/config/log/dialog/error/online/forward/hotkey/share/update"
             );
+        }
+    }
+
+    #[test]
+    fn update_errors_are_translated_per_language() {
+        let check_cases = [
+            UpdateCheckError::Disabled,
+            UpdateCheckError::Fetch(FetchError::Timeout),
+            UpdateCheckError::BadFeed("invalid json".into()),
+        ];
+        for err in &check_cases {
+            let en = update_check_error_message_in(err, "en");
+            let zh = update_check_error_message_in(err, "zh-CN");
+            assert!(!en.trim().is_empty() && !zh.trim().is_empty() && en != zh);
+        }
+        let dl_cases = [
+            UpdateDownloadError::NoZipAsset,
+            UpdateDownloadError::Failed("disk full".into()),
+        ];
+        for err in &dl_cases {
+            let en = update_download_error_message_in(err, "en");
+            let zh = update_download_error_message_in(err, "zh-CN");
+            assert!(!en.trim().is_empty() && !zh.trim().is_empty() && en != zh);
         }
     }
 }

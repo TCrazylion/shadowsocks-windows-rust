@@ -50,6 +50,7 @@ fn main() {
     let exe = std::env::current_exe().unwrap_or_default();
 
     // 语言要先于一切用户可见文案确定：托盘菜单、对话框都从它取文案
+    let saved_version = ss_core::config::saved_version_on_disk(&dir);
     let cfg = ss_core::config::GuiConfig::load(&dir);
     let language = i18n::init(&cfg.language);
     let cli_args = cli::parse_args(std::env::args().skip(1));
@@ -88,6 +89,9 @@ fn main() {
     language.log();
     if let Some(e) = instance_check_error {
         tracing::warn!("single instance check failed: {e}");
+    }
+    if let Some(saved) = saved_version.as_deref() {
+        let _ = ss_core::update::migrate_pac_on_version_change(&dir, &cfg, saved);
     }
 
     let runtime = tokio::runtime::Builder::new_multi_thread()

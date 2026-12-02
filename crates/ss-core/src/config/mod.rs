@@ -433,6 +433,19 @@ impl GuiConfig {
     }
 }
 
+/// 读取磁盘上 `gui-config.json` 里的 `version` 字段（用于升级后首次启动的版本迁移）。
+///
+/// 宽容解析：字符串原样返回；数字转成字符串；文件不存在、解析失败或没有该字段返回 `None`。
+pub fn saved_version_on_disk(dir: &Path) -> Option<String> {
+    let text = std::fs::read_to_string(dir.join(CONFIG_FILE)).ok()?;
+    let value: serde_json::Value = serde_json::from_str(&text).ok()?;
+    match value.get("version")? {
+        serde_json::Value::String(s) => Some(s.clone()),
+        serde_json::Value::Number(n) => Some(n.to_string()),
+        _ => None,
+    }
+}
+
 // ---------------------------------------------------------------------------
 // 校验（对应 Configuration.Check* 抛异常逻辑）
 // ---------------------------------------------------------------------------
@@ -787,6 +800,29 @@ mod tests {
         assert_eq!(cfg.user_agent_string(), format!("MyClient/{} (fork)", crate::CONFIG_VERSION));
         cfg.userAgent = "   ".into();
         assert_eq!(cfg.user_agent_string(), format!("ShadowsocksWindows/{}", crate::CONFIG_VERSION));
+    }
+
+    #[test]
+    fn saved_version_on_disk_handles_string_number_and_missing() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = saved_version_on_disk(dir.path());
+
+        std::fs::write(dir.path().join(CONFIG_FILE), r#"{"version":"0.1.0.0"}"#).unwrap();
+        let as_str = saved_version_on_disk(dir.path());
+
+        std::fs::write(dir.path().join(CONFIG_FILE), r#"{"version":4}"#).unwrap();
+        let as_num = saved_version_on_disk(dir.path());
+
+        std::fs::write(dir.path().join(CONFIG_FILE), r#"{"localPort":1080}"#).unwrap();
+        let no_field = saved_version_on_disk(dir.path());
+
+        std::fs::write(dir.path().join(CONFIG_FILE), "{invalid").unwrap();
+        let bad_json = saved_version_on_disk(dir.path());
+
+        assert_eq!(
+            (missing, as_str, as_num, no_field, bad_json),
+            (None, Some("0.1.0.0".into()), Some("4".into()), None, None)
+        );
     }
 
     /// 无法解析的配置先留底，避免之后的保存把用户原有服务器列表覆盖掉。

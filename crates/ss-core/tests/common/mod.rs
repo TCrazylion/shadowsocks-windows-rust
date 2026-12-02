@@ -129,3 +129,56 @@ pub async fn wait_port(addr: SocketAddr) {
     }
     panic!("{} did not become reachable", addr);
 }
+
+/// 静态 HTTP 源站：按请求路径查表返回 `200 OK`，未命中返回 `404 Not Found`。
+/// 只绑定 `127.0.0.1` 的空闲端口。
+pub async fn start_static_http_origin(routes: Vec<(String, Vec<u8>)>) -> SocketAddr {
+    use std::collections::HashMap;
+    use std::sync::Arc;
+    use tokio::io::{AsyncBufReadExt, BufReader};
+
+    let map: Arc<HashMap<String, Vec<u8>>> = Arc::new(routes.into_iter().collect());
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        loop {
+            let Ok((stream, _)) = listener.accept().await else {
+                break;
+            };
+            let map = Arc::clone(&map);
+            tokio::spawn(async move {
+                let (reader, mut writer) = stream.into_split();
+                let mut reader = BufReader::new(reader);
+                let mut first_line = String::new();
+                if reader.read_line(&mut first_line).await.unwrap_or(0) == 0 {
+                    return;
+                }
+                loop {
+                    let mut line = String::new();
+                    match reader.read_line(&mut line).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(_) if line == "\r\n" || line == "\n" => break,
+                        Ok(_) => {}
+                    }
+                }
+                let path = first_line
+                    .split_whitespace()
+                    .nth(1)
+                    .unwrap_or("/")
+                    .to_string();
+                let (status, body) = match map.get(&path) {
+                    Some(body) => ("200 OK", body.as_slice()),
+                    None => ("404 Not Found", b"not found".as_slice()),
+                };
+                let head = format!(
+                    "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = writer.write_all(head.as_bytes()).await;
+                let _ = writer.write_all(body).await;
+                let _ = writer.shutdown().await;
+            });
+        }
+    });
+    addr
+}
