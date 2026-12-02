@@ -24,6 +24,7 @@ pub mod net;
 pub mod pac;
 pub mod plugin;
 pub mod protocol;
+pub mod qrcode;
 pub mod ssengine;
 pub mod startup;
 pub mod subscription;

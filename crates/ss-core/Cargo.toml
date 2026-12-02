@@ -32,6 +32,8 @@ anyhow.workspace = true
 single-instance = "0.3"
 md-5.workspace = true
 getrandom = "0.3"
+qrcode.workspace = true
+rqrr.workspace = true
 
 # HTTP 客户端（订阅、更新检查）。只开 rustls-no-provider：crypto provider 显式指定为
 # 与引擎相同的 aws-lc-rs；默认 feature 会带上 ring，与 aws-lc-rs 并存时 rustls 的默认

@@ -19,11 +19,13 @@ use tokio::sync::mpsc;
 
 use ss_core::config::GuiConfig;
 use ss_core::controller::{AppHandle, Command, Event, OnlineConfigError};
+use ss_core::qrcode::QrPayloadKind;
 
 use crate::i18n;
 use crate::windows::{
     config_window::ConfigWindow, forward_proxy_window::ForwardProxyWindow,
     hotkey_window::HotkeyWindow, log_window::LogWindow, online_config_window::OnlineConfigWindow,
+    share_window::ShareWindow,
 };
 
 /// 托盘线程发往 GPUI 主线程的命令。
@@ -48,6 +50,10 @@ pub enum UiCommand {
     OpenForwardProxyWindow,
     /// 打开"编辑快捷键"窗口
     OpenHotkeyWindow,
+    /// 打开"服务器分享"窗口
+    OpenShareWindow,
+    /// 从屏幕扫描二维码
+    ScanQrCodeFromScreen,
 }
 
 static UI_TX: OnceLock<mpsc::UnboundedSender<UiCommand>> = OnceLock::new();
@@ -73,6 +79,7 @@ pub enum WindowKind {
     OnlineConfig,
     ForwardProxy,
     Hotkey,
+    Share,
 }
 
 /// 全局应用模型（GPUI Entity）。
@@ -84,6 +91,7 @@ pub struct AppModel {
     pub online_config_window: Option<AnyWindowHandle>,
     pub forward_proxy_window: Option<AnyWindowHandle>,
     pub hotkey_window: Option<AnyWindowHandle>,
+    pub share_window: Option<AnyWindowHandle>,
     /// 监听窗口关闭；Subscription 被 drop 即取消，必须一直持有
     _on_window_closed: Subscription,
 }
@@ -108,6 +116,7 @@ impl AppModel {
             online_config_window: None,
             forward_proxy_window: None,
             hotkey_window: None,
+            share_window: None,
             _on_window_closed: on_window_closed,
         }
     }
@@ -119,6 +128,7 @@ impl AppModel {
             WindowKind::OnlineConfig => self.online_config_window,
             WindowKind::ForwardProxy => self.forward_proxy_window,
             WindowKind::Hotkey => self.hotkey_window,
+            WindowKind::Share => self.share_window,
         }
     }
 
@@ -129,6 +139,7 @@ impl AppModel {
             WindowKind::OnlineConfig => self.online_config_window = handle,
             WindowKind::ForwardProxy => self.forward_proxy_window = handle,
             WindowKind::Hotkey => self.hotkey_window = handle,
+            WindowKind::Share => self.share_window = handle,
         }
     }
 
@@ -153,6 +164,9 @@ impl AppModel {
         }
         if is(&self.hotkey_window) {
             self.hotkey_window = None;
+        }
+        if is(&self.share_window) {
+            self.share_window = None;
         }
     }
 }
@@ -228,6 +242,10 @@ pub fn init(
                 UiCommand::OpenHotkeyWindow => {
                     open_hotkey_window(cx);
                 }
+                UiCommand::OpenShareWindow => {
+                    open_share_window(cx);
+                }
+                UiCommand::ScanQrCodeFromScreen => scan_qrcode_from_screen(cx),
             });
         }
     })
@@ -335,6 +353,15 @@ pub(crate) fn open_hotkey_window(cx: &mut App) -> Option<AnyWindowHandle> {
         WindowKind::Hotkey,
         hotkey_window_options(),
         |app, _, window, cx| cx.new(|cx| HotkeyWindow::new(app, window, cx)),
+    )
+}
+
+pub(crate) fn open_share_window(cx: &mut App) -> Option<AnyWindowHandle> {
+    open_window(
+        cx,
+        WindowKind::Share,
+        share_window_options(),
+        |app, model, window, cx| cx.new(|cx| ShareWindow::new(app, model, window, cx)),
     )
 }
 
@@ -550,6 +577,110 @@ fn import_text(cx: &mut App, text: String, confirm: bool) {
         let _ = handle.update(cx, |_, window, cx| {
             show_import_confirm_dialog(window, cx, app, text);
         });
+    }
+}
+
+/// 在后台线程抓取全屏二维码，识别后回到主线程打开配置窗口并分发结果。
+fn scan_qrcode_from_screen(cx: &mut App) {
+    let app = model().read(cx).app.clone();
+    cx.spawn(async move |cx: &mut AsyncApp| {
+        let result = cx
+            .background_executor()
+            .spawn(async { crate::screen_capture::scan_all_monitors_for_qr() })
+            .await;
+        cx.update(|cx| {
+            if let Some(handle) = open_config_window(cx) {
+                let _ = handle.update(cx, |_, window, cx| {
+                    handle_scanned_qr_result_in_window(window, cx, app.clone(), result);
+                });
+            }
+        });
+    })
+    .detach();
+}
+
+/// 扫屏结果安全分发（生产路径与无头 UI 测试共用）。
+pub(crate) fn handle_scanned_qr_result_in_window(
+    window: &mut Window,
+    cx: &mut App,
+    app: AppHandle,
+    result: Option<String>,
+) {
+    let Some(raw) = result else {
+        show_dialog(
+            window,
+            cx,
+            t!("dialog.qr_scan_title"),
+            t!("dialog.qr_not_found"),
+        );
+        return;
+    };
+
+    match ss_core::qrcode::classify_qr_payload(&raw) {
+        QrPayloadKind::HttpUrl(url) => {
+            window.open_alert_dialog(cx, move |alert, _, _| {
+                let url_for_ok = url.clone();
+                alert
+                    .confirm()
+                    .title(t!("dialog.qr_open_url_title").to_string())
+                    .description(t!("dialog.qr_open_url_confirm", url = &url).to_string())
+                    .ok_text(t!("dialog.ok").to_string())
+                    .cancel_text(t!("dialog.cancel").to_string())
+                    .on_ok(move |_, _, _| {
+                        open_http_url(&url_for_ok);
+                        true
+                    })
+            });
+        }
+        QrPayloadKind::ShadowsocksUrl(text) => {
+            // 用户主动扫屏动作：免二次确认直接导入，导入结果走现有 Event::ServersImported
+            app.send(Command::ImportServersFromText(text));
+        }
+        QrPayloadKind::Invalid(content) => {
+            show_dialog(
+                window,
+                cx,
+                t!("dialog.qr_scan_title"),
+                t!("dialog.qr_invalid", content = &content),
+            );
+        }
+    }
+}
+
+/// 仅安全打开已确认的 `http://` / `https://` URL（直接调用 `ShellExecuteW`，绝不走 `cmd /c start`）。
+fn open_http_url(url: &str) {
+    let trimmed = url.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    if !(lower.starts_with("http://") || lower.starts_with("https://")) || trimmed.contains('\0') {
+        tracing::warn!("refusing to open non-http(s) URL");
+        return;
+    }
+    #[cfg(windows)]
+    {
+        use std::ptr::{null, null_mut};
+        use windows_sys::Win32::UI::Shell::ShellExecuteW;
+        use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+
+        let op: Vec<u16> = "open\0".encode_utf16().collect();
+        let target: Vec<u16> = trimmed.encode_utf16().chain(std::iter::once(0)).collect();
+        // SAFETY: op 与 target 均以 NUL 结尾且在调用期间存活；仅传入已校验的 http(s) URL。
+        let res = unsafe {
+            ShellExecuteW(
+                null_mut(),
+                op.as_ptr(),
+                target.as_ptr(),
+                null(),
+                null(),
+                SW_SHOWNORMAL,
+            )
+        };
+        if (res as isize) <= 32 {
+            tracing::warn!("ShellExecuteW failed with code {}", res as isize);
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = trimmed;
     }
 }
 
@@ -794,6 +925,21 @@ pub fn hotkey_window_options() -> WindowOptions {
         window_min_size: Some(size(px(540.), px(360.))),
         titlebar: Some(TitlebarOptions {
             title: Some(t!("hotkey.title").to_string().into()),
+            ..TitleBar::title_bar_options()
+        }),
+        ..TitleBar::window_options()
+    }
+}
+
+pub fn share_window_options() -> WindowOptions {
+    WindowOptions {
+        window_bounds: Some(WindowBounds::Windowed(Bounds {
+            origin: point(px(360.), px(200.)),
+            size: size(px(660.), px(400.)),
+        })),
+        window_min_size: Some(size(px(560.), px(360.))),
+        titlebar: Some(TitlebarOptions {
+            title: Some(t!("share.title").to_string().into()),
             ..TitleBar::title_bar_options()
         }),
         ..TitleBar::window_options()

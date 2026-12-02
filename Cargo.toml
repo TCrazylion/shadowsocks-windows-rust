@@ -49,6 +49,8 @@ anyhow = "1"
 
 # Misc
 md-5 = "0.10"
+qrcode = { version = "0.15", default-features = false }
+rqrr = "0.11"
 
 [profile.release]
 lto = true

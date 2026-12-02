@@ -440,9 +440,9 @@ mod tests {
             // online 是在线配置窗口（WP4），forward 是正向代理设置窗口（WP5）
             let group = key.split('.').next().unwrap_or_default();
             assert!(
-                ["tray", "config", "log", "dialog", "error", "online", "forward", "hotkey"]
+                ["tray", "config", "log", "dialog", "error", "online", "forward", "hotkey", "share"]
                     .contains(&group),
-                "{key} is not under tray/config/log/dialog/error/online/forward/hotkey"
+                "{key} is not under tray/config/log/dialog/error/online/forward/hotkey/share"
             );
         }
     }
