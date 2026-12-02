@@ -8,16 +8,20 @@
 //! - [`sysproxy`]   ← Controller/System/SystemProxy.cs + Util/SystemProxy/Sysproxy.cs
 //! - [`controller`] ← Controller/ShadowsocksController.cs
 //! - [`startup`]    ← Controller/System/AutoStartup.cs + Program.cs 单实例互斥
+//! - [`protocol`]   ← Controller/System/ProtocolHandler.cs（ss:// 协议关联）
+//! - [`ipc`]        ← Controller/Service/IPCService.cs（本机实例间命名管道转发）
 //! - [`logging`]    ← NLog 相关（改为 tracing）
 //! - [`net`]        ← ShadowsocksController.GetHttpClient()（订阅 / 更新检查共用的下载器）
 //! - [`subscription`] ← Controller/Service/OnlineConfigResolver.cs（SIP008 订阅）
 
 pub mod config;
 pub mod controller;
+pub mod ipc;
 pub mod logging;
 pub mod net;
 pub mod pac;
 pub mod plugin;
+pub mod protocol;
 pub mod ssengine;
 pub mod startup;
 pub mod subscription;

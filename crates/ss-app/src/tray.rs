@@ -70,6 +70,7 @@ const ID_FORWARD_PROXY: &str = "forward_proxy";
 const ID_ONLINE_CONFIG: &str = "online_config";
 const ID_SHARE_LAN: &str = "share_lan";
 const ID_AUTO_START: &str = "auto_start";
+const ID_PROTOCOL_ASSOC: &str = "protocol_assoc";
 const ID_SHOW_LOGS: &str = "show_logs";
 const ID_VERBOSE_LOG: &str = "verbose_log";
 const ID_PLUGIN_OUTPUT: &str = "plugin_output";
@@ -230,6 +231,7 @@ struct TrayMenuHandles {
     secure_pac: CheckMenuItem,
     share_lan: CheckMenuItem,
     auto_start: CheckMenuItem,
+    protocol_assoc: CheckMenuItem,
     verbose_log: CheckMenuItem,
     plugin_output: CheckMenuItem,
 }
@@ -397,6 +399,13 @@ fn run_tray(app: AppHandle) {
         ss_core::startup::is_auto_start(&exe),
         None,
     );
+    let protocol_assoc = CheckMenuItem::with_id(
+        ID_PROTOCOL_ASSOC,
+        t!("tray.associate_ss_links"),
+        true,
+        ss_core::protocol::is_associated(&exe),
+        None,
+    );
     let show_logs = MenuItem::with_id(ID_SHOW_LOGS, t!("tray.show_logs"), true, None);
     let verbose_log =
         CheckMenuItem::with_id(ID_VERBOSE_LOG, t!("tray.verbose_logging"), true, cfg.isVerboseLogging, None);
@@ -417,6 +426,7 @@ fn run_tray(app: AppHandle) {
     let _ = menu.append(&online_config);
     let _ = menu.append(&share_lan);
     let _ = menu.append(&auto_start);
+    let _ = menu.append(&protocol_assoc);
     let _ = menu.append(&PredefinedMenuItem::separator());
     let _ = menu.append(&show_logs);
     let _ = menu.append(&verbose_log);
@@ -447,6 +457,7 @@ fn run_tray(app: AppHandle) {
             secure_pac,
             share_lan,
             auto_start,
+            protocol_assoc,
             verbose_log,
             plugin_output,
         },
@@ -551,9 +562,10 @@ fn refresh(state: &SharedTray) {
     menu.share_lan.set_checked(cfg.shareOverLan);
     menu.verbose_log.set_checked(cfg.isVerboseLogging);
     menu.plugin_output.set_checked(cfg.showPluginOutput);
-    menu.auto_start.set_checked(ss_core::startup::is_auto_start(
-        &std::env::current_exe().unwrap_or_default(),
-    ));
+    let exe = std::env::current_exe().unwrap_or_default();
+    menu.auto_start.set_checked(ss_core::startup::is_auto_start(&exe));
+    menu.protocol_assoc
+        .set_checked(ss_core::protocol::is_associated(&exe));
     let _ = tray.tray.set_tooltip(Some(truncate_tooltip(tooltip_text(&cfg))));
     let _ = tray
         .tray
@@ -631,6 +643,21 @@ fn handle_menu_event(state: &SharedTray, id: &str) {
             let enable = !ss_core::startup::is_auto_start(&exe);
             if let Err(e) = ss_core::startup::set_auto_start(&exe, enable) {
                 tracing::error!("failed to update autostart: {e:#}");
+            }
+        }
+        ID_PROTOCOL_ASSOC => {
+            let exe = std::env::current_exe().unwrap_or_default();
+            let target = !ss_core::protocol::is_associated(&exe);
+            if let Err(e) = ss_core::protocol::set_associated(&exe, target) {
+                tracing::warn!("failed to update ss:// protocol association: {e:#}");
+                crate::bridge::send(UiCommand::ShowError(
+                    t!("error.registry_update_failed").to_string(),
+                ));
+            }
+            if let Some(tray) = state.lock().expect("tray lock").as_ref() {
+                tray.menu
+                    .protocol_assoc
+                    .set_checked(ss_core::protocol::is_associated(&exe));
             }
         }
         ID_SHOW_LOGS => crate::bridge::send(UiCommand::OpenLogWindow),

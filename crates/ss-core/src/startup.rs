@@ -38,13 +38,15 @@ pub fn is_auto_start(exe_path: &Path) -> bool {
 }
 
 fn run_value_name(exe_path: &Path) -> String {
-    format!("ShadowsocksRust_0x{:016x}", stable_hash(exe_path))
+    format!("ShadowsocksRust_0x{:016x}", stable_exe_hash(exe_path))
 }
 
-/// 稳定哈希（不依赖 std HashMap 的随机种子）：FNV-1a。
-fn stable_hash(path: &Path) -> u64 {
+/// 可执行文件路径的稳定哈希（不依赖 std HashMap 的随机种子）：FNV-1a。
+///
+/// 供开机自启值名、单实例互斥量与本机 IPC 命名管道共用，保证三者使用同一套哈希。
+pub fn stable_exe_hash(exe: &Path) -> u64 {
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-    for b in path.to_string_lossy().as_bytes() {
+    for b in exe.to_string_lossy().as_bytes() {
         hash ^= *b as u64;
         hash = hash.wrapping_mul(0x1000_0000_01b3);
     }
@@ -60,7 +62,7 @@ fn stable_hash(path: &Path) -> u64 {
 pub fn acquire_single_instance(
     exe_path: &Path,
 ) -> anyhow::Result<Option<single_instance::SingleInstance>> {
-    let name = format!("ShadowsocksRust_SingleInstance_{}", stable_hash(exe_path));
+    let name = format!("ShadowsocksRust_SingleInstance_{}", stable_exe_hash(exe_path));
     match single_instance::SingleInstance::new(&name) {
         Ok(instance) if instance.is_single() => Ok(Some(instance)),
         Ok(_) => Ok(None),
@@ -74,9 +76,9 @@ mod tests {
 
     #[test]
     fn hash_is_stable_and_path_sensitive() {
-        let a = stable_hash(Path::new("C:/a/ss.exe"));
-        assert_eq!(a, stable_hash(Path::new("C:/a/ss.exe")));
-        assert_ne!(a, stable_hash(Path::new("C:/b/ss.exe")));
+        let a = stable_exe_hash(Path::new("C:/a/ss.exe"));
+        assert_eq!(a, stable_exe_hash(Path::new("C:/a/ss.exe")));
+        assert_ne!(a, stable_exe_hash(Path::new("C:/b/ss.exe")));
     }
 
     #[test]
@@ -90,7 +92,7 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn single_instance_holds_the_mutex_only_while_the_guard_is_alive() {
-        let name = format!("ss-rust-test-{}", stable_hash(Path::new("x")));
+        let name = format!("ss-rust-test-{}", stable_exe_hash(Path::new("x")));
         let guard = single_instance::SingleInstance::new(&name).unwrap();
         assert!(guard.is_single());
         assert!(!single_instance::SingleInstance::new(&name).unwrap().is_single());

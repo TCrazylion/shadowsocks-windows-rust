@@ -289,7 +289,7 @@ fn first_run_opens_the_config_window_without_an_error_dialog(cx: &mut TestAppCon
     let dir = tempfile::tempdir().unwrap();
     // 默认配置即"空服务器"；启动错误为 None（控制器测试另有覆盖）
     let (_runtime, app) = start_controller(dir.path());
-    cx.update(|cx| crate::bridge::init(cx, app.clone(), None));
+    cx.update(|cx| crate::bridge::init(cx, app.clone(), None, None));
 
     let log_window = cx.update(|cx| crate::bridge::model().read(cx).log_window);
     assert!(log_window.is_none(), "the log window must not open on its own");
@@ -767,4 +767,40 @@ fn forward_proxy_window_warns_when_the_server_has_a_plugin(cx: &mut TestAppConte
         assert_eq!(window.find("forward-port").value(), Some("1081"));
     })
     .unwrap();
+}
+
+/// 外部 URL / IPC 导入确认对话框：中英文下均可正常渲染，未确认前不修改服务器列表。
+#[gpui_kit::test]
+fn import_url_confirm_dialog_renders_and_waits_for_confirmation(cx: &mut TestAppContext) {
+    let _serial = serial();
+    let dir = tempfile::tempdir().unwrap();
+    let (_runtime, app) = start_controller(dir.path());
+    cx.update(gpui_kit::init);
+    let (handle, _view) = open_config_window(cx, &app);
+
+    let initial_len = app.snapshot().configs.len();
+    let url = "ss://YWVzLTI1Ni1nY206cGFzcw@127.0.0.1:8388#confirm-test";
+
+    for locale in ["en", "zh-CN"] {
+        rust_i18n::set_locale(locale);
+        cx.update_window(handle, |_, window, cx| {
+            crate::bridge::show_import_confirm_dialog(window, cx, app.clone(), url.to_string());
+        })
+        .unwrap();
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(
+                window.try_find("dialog").is_some(),
+                "import confirm dialog must render in {locale}"
+            );
+            window.within("dialog").click("cancel", cx);
+        })
+        .unwrap();
+        assert_eq!(
+            app.snapshot().configs.len(),
+            initial_len,
+            "configs must not change before confirmation ({locale})"
+        );
+    }
+    rust_i18n::set_locale("en");
 }
