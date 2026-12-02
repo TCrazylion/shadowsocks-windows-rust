@@ -23,7 +23,7 @@ use ss_core::controller::{AppHandle, Command, Event, OnlineConfigError};
 use crate::i18n;
 use crate::windows::{
     config_window::ConfigWindow, forward_proxy_window::ForwardProxyWindow,
-    log_window::LogWindow, online_config_window::OnlineConfigWindow,
+    hotkey_window::HotkeyWindow, log_window::LogWindow, online_config_window::OnlineConfigWindow,
 };
 
 /// 托盘线程发往 GPUI 主线程的命令。
@@ -46,6 +46,8 @@ pub enum UiCommand {
     OpenOnlineConfigWindow,
     /// 打开"正向代理设置"窗口
     OpenForwardProxyWindow,
+    /// 打开"编辑快捷键"窗口
+    OpenHotkeyWindow,
 }
 
 static UI_TX: OnceLock<mpsc::UnboundedSender<UiCommand>> = OnceLock::new();
@@ -70,6 +72,7 @@ pub enum WindowKind {
     Log,
     OnlineConfig,
     ForwardProxy,
+    Hotkey,
 }
 
 /// 全局应用模型（GPUI Entity）。
@@ -80,6 +83,7 @@ pub struct AppModel {
     pub log_window: Option<AnyWindowHandle>,
     pub online_config_window: Option<AnyWindowHandle>,
     pub forward_proxy_window: Option<AnyWindowHandle>,
+    pub hotkey_window: Option<AnyWindowHandle>,
     /// 监听窗口关闭；Subscription 被 drop 即取消，必须一直持有
     _on_window_closed: Subscription,
 }
@@ -103,6 +107,7 @@ impl AppModel {
             log_window: None,
             online_config_window: None,
             forward_proxy_window: None,
+            hotkey_window: None,
             _on_window_closed: on_window_closed,
         }
     }
@@ -113,6 +118,7 @@ impl AppModel {
             WindowKind::Log => self.log_window,
             WindowKind::OnlineConfig => self.online_config_window,
             WindowKind::ForwardProxy => self.forward_proxy_window,
+            WindowKind::Hotkey => self.hotkey_window,
         }
     }
 
@@ -122,6 +128,7 @@ impl AppModel {
             WindowKind::Log => self.log_window = handle,
             WindowKind::OnlineConfig => self.online_config_window = handle,
             WindowKind::ForwardProxy => self.forward_proxy_window = handle,
+            WindowKind::Hotkey => self.hotkey_window = handle,
         }
     }
 
@@ -143,6 +150,9 @@ impl AppModel {
         }
         if is(&self.forward_proxy_window) {
             self.forward_proxy_window = None;
+        }
+        if is(&self.hotkey_window) {
+            self.hotkey_window = None;
         }
     }
 }
@@ -214,6 +224,9 @@ pub fn init(
                 }
                 UiCommand::OpenForwardProxyWindow => {
                     open_forward_proxy_window(cx);
+                }
+                UiCommand::OpenHotkeyWindow => {
+                    open_hotkey_window(cx);
                 }
             });
         }
@@ -313,6 +326,15 @@ pub(crate) fn open_forward_proxy_window(cx: &mut App) -> Option<AnyWindowHandle>
         |app, model, window, cx| {
             cx.new(|cx| ForwardProxyWindow::new(app, model, window, cx))
         },
+    )
+}
+
+pub(crate) fn open_hotkey_window(cx: &mut App) -> Option<AnyWindowHandle> {
+    open_window(
+        cx,
+        WindowKind::Hotkey,
+        hotkey_window_options(),
+        |app, _, window, cx| cx.new(|cx| HotkeyWindow::new(app, window, cx)),
     )
 }
 
@@ -757,6 +779,21 @@ pub fn log_window_options() -> WindowOptions {
         window_min_size: Some(size(px(600.), px(360.))),
         titlebar: Some(TitlebarOptions {
             title: Some(t!("log.title").to_string().into()),
+            ..TitleBar::title_bar_options()
+        }),
+        ..TitleBar::window_options()
+    }
+}
+
+pub fn hotkey_window_options() -> WindowOptions {
+    WindowOptions {
+        window_bounds: Some(WindowBounds::Windowed(Bounds {
+            origin: point(px(340.), px(200.)),
+            size: size(px(620.), px(420.)),
+        })),
+        window_min_size: Some(size(px(540.), px(360.))),
+        titlebar: Some(TitlebarOptions {
+            title: Some(t!("hotkey.title").to_string().into()),
             ..TitleBar::title_bar_options()
         }),
         ..TitleBar::window_options()

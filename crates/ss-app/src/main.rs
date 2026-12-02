@@ -15,6 +15,7 @@
 
 mod bridge;
 mod cli;
+mod hotkey;
 mod i18n;
 mod tray;
 mod windows;
@@ -93,7 +94,16 @@ fn main() {
     gpui_kit::application()
         .with_assets(gpui_kit::assets::Assets)
         .run(move |cx| {
+            let startup_hotkey = app.snapshot().hotkey.clone();
             bridge::init(cx, app, startup_error, initial_open_url);
+            if startup_hotkey.RegHotkeysAtStartup {
+                let report = hotkey::apply_hotkeys(&startup_hotkey, true);
+                if !hotkey::report_all_ok(&report) {
+                    bridge::send(bridge::UiCommand::ShowError(
+                        t!("error.register_hotkey_failed").to_string(),
+                    ));
+                }
+            }
             let _enter = rt_handle.enter();
             match ss_core::ipc::spawn_server(pipe_name, |url| {
                 bridge::send(bridge::UiCommand::ImportText {

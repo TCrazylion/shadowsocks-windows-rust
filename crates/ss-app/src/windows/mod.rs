@@ -3,5 +3,6 @@
 
 pub mod config_window;
 pub mod forward_proxy_window;
+pub mod hotkey_window;
 pub mod log_window;
 pub mod online_config_window;
