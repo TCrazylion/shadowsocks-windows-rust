@@ -134,6 +134,8 @@ pub struct SystemProxyManager {
     /// 接管时的本地端口与本地 PAC URL，用于识别自己写入的残留值
     local_port: u16,
     local_pac_url: Option<String>,
+    /// 最近一次应用设置时配置的在线 PAC 地址（被原样写入 AutoConfigURL，按整串识别）
+    online_pac_url: Option<String>,
 }
 
 impl SystemProxyManager {
@@ -144,6 +146,7 @@ impl SystemProxyManager {
             applied: None,
             local_port: 0,
             local_pac_url: None,
+            online_pac_url: None,
         }
     }
 
@@ -160,6 +163,9 @@ impl SystemProxyManager {
     ) -> anyhow::Result<()> {
         self.local_port = local_port;
         self.local_pac_url = local_pac_url.map(str::to_string);
+        self.online_pac_url = online_pac_url
+            .filter(|url| !url.is_empty())
+            .map(str::to_string);
         if !enabled {
             self.restore()?;
             self.recover_stale(local_pac_url)?;
@@ -217,7 +223,12 @@ impl SystemProxyManager {
             return Ok(());
         };
         let current = win::query()?;
-        if !is_ours(&current, self.local_port, local_pac_url) {
+        if !is_stale_ours(
+            &current,
+            self.local_port,
+            local_pac_url,
+            self.online_pac_url.as_deref(),
+        ) {
             // 用户此后已自行改过设置，记录作废
             let mut stale = stored;
             stale.UserSettingsRecorded = false;
@@ -236,6 +247,7 @@ impl SystemProxyManager {
             &current,
             localhost.as_deref(),
             self.local_pac_url.as_deref(),
+            self.online_pac_url.as_deref(),
         );
         win::apply(&options)?;
 
@@ -251,7 +263,13 @@ impl SystemProxyManager {
     fn takeover(&mut self, local_pac_url: Option<&str>) -> anyhow::Result<()> {
         let current = win::query()?;
         let stored = load_backup(&self.backup_path());
-        let (backup, how) = decide_backup(stored, &current, self.local_port, local_pac_url);
+        let (backup, how) = decide_backup(
+            stored,
+            &current,
+            self.local_port,
+            local_pac_url,
+            self.online_pac_url.as_deref(),
+        );
         match how {
             Takeover::Recovered => {
                 tracing::info!("resuming system proxy takeover recorded in a previous run")
@@ -320,6 +338,23 @@ fn strip_query(url: &str) -> &str {
     url.split('?').next().unwrap_or(url)
 }
 
+/// 当前 PAC 地址是否正是我们写入的在线 PAC（整串相等）。
+fn is_our_online_pac(current: Option<&str>, online_pac_url: Option<&str>) -> bool {
+    matches!((current, online_pac_url), (Some(cur), Some(ours)) if cur == ours)
+}
+
+/// 崩溃后系统里留下的设置是不是我们的：本地代理、本地 PAC，或在线 PAC 模式下原样写入的在线 PAC。
+/// 不认在线 PAC 的话，在线 PAC 模式下崩溃后残留的设置永远恢复不掉，备份也会被误判作废。
+fn is_stale_ours(
+    current: &ConnSettings,
+    local_port: u16,
+    local_pac_url: Option<&str>,
+    online_pac_url: Option<&str>,
+) -> bool {
+    is_ours(current, local_port, local_pac_url)
+        || is_our_online_pac(current.autoconfig_url.as_deref(), online_pac_url)
+}
+
 fn record(current: &ConnSettings) -> UserProxyBackup {
     UserProxyBackup {
         UserSettingsRecorded: true,
@@ -343,19 +378,30 @@ fn strip_ours(current: &ConnSettings) -> UserProxyBackup {
 }
 
 /// 决定接管时的用户原始设置。
+///
+/// 在线 PAC 与本地 PAC 不同：它的地址由用户配置，也可能正是用户自己在用的设置。只有上次接管
+/// 留下的记录能证明当前的在线 PAC 是我们崩溃前写入的；没有记录时无从分辨，仍按用户原设置记录。
 fn decide_backup(
     stored: Option<UserProxyBackup>,
     current: &ConnSettings,
     local_port: u16,
     local_pac_url: Option<&str>,
+    online_pac_url: Option<&str>,
 ) -> (UserProxyBackup, Takeover) {
+    let recorded = stored.filter(|s| s.UserSettingsRecorded);
     if is_ours(current, local_port, local_pac_url) {
-        return match stored.filter(|s| s.UserSettingsRecorded) {
+        return match recorded {
             Some(stored) => (stored, Takeover::Recovered),
             None => (strip_ours(current), Takeover::Reconstructed),
         };
     }
-    (record(current), Takeover::Recorded)
+    match recorded {
+        // 在线 PAC 模式下的崩溃残留：有上次接管的记录为证
+        Some(stored) if is_our_online_pac(current.autoconfig_url.as_deref(), online_pac_url) => {
+            (stored, Takeover::Recovered)
+        }
+        _ => (record(current), Takeover::Recorded),
+    }
 }
 
 /// 对应 sysproxy `set`：备份里有值就写回；没有值且当前值是我们的残留则清除；
@@ -365,6 +411,7 @@ fn restore_options(
     current: &ConnSettings,
     our_server: Option<&str>,
     our_pac_url: Option<&str>,
+    our_online_pac_url: Option<&str>,
 ) -> Vec<ConnOption> {
     fn one(
         stored: &Option<String>,
@@ -393,11 +440,12 @@ fn restore_options(
         build_bypass_list(None) == current.bypass.as_deref().unwrap_or_default(),
         ConnOption::Bypass,
     ));
-    // PAC 模式下写入过 AutoConfigURL：用户原本有值就写回，没有则清掉我们的残留
+    // PAC 模式下写入过 AutoConfigURL（本地或在线）：用户原本有值就写回，没有则清掉我们的残留
     options.extend(one(
         &backup.PacUrl,
         &current.autoconfig_url,
-        pac_is_ours(current.autoconfig_url.as_deref(), our_pac_url),
+        pac_is_ours(current.autoconfig_url.as_deref(), our_pac_url)
+            || is_our_online_pac(current.autoconfig_url.as_deref(), our_online_pac_url),
         ConnOption::AutoConfigUrl,
     ));
     options
@@ -672,7 +720,7 @@ mod tests {
     #[test]
     fn takeover_records_user_settings() {
         let cur = conn(3, "corp:8080", "");
-        let (backup, how) = decide_backup(None, &cur, 1080, Some("http://127.0.0.1:8090/pac?hash=x"));
+        let (backup, how) = decide_backup(None, &cur, 1080, Some("http://127.0.0.1:8090/pac?hash=x"), None);
         assert_eq!(how, Takeover::Recorded);
         assert_eq!(backup.Flags, "3");
         assert_eq!(backup.ProxyServer.as_deref(), Some("corp:8080"));
@@ -689,7 +737,7 @@ mod tests {
             ProxyServer: Some("corp:8080".into()),
             ..Default::default()
         };
-        let (backup, how) = decide_backup(Some(stored.clone()), &cur, 1080, Some("http://127.0.0.1:8090/pac?hash=z"));
+        let (backup, how) = decide_backup(Some(stored.clone()), &cur, 1080, Some("http://127.0.0.1:8090/pac?hash=z"), None);
         assert_eq!(how, Takeover::Recovered);
         assert_eq!(backup, stored);
     }
@@ -698,13 +746,13 @@ mod tests {
     #[test]
     fn takeover_reconstructs_without_record() {
         let cur = conn(5, "", "http://127.0.0.1:8090/pac?hash=abc");
-        let (backup, how) = decide_backup(None, &cur, 1080, Some("http://127.0.0.1:8090/pac?hash=z"));
+        let (backup, how) = decide_backup(None, &cur, 1080, Some("http://127.0.0.1:8090/pac?hash=z"), None);
         assert_eq!(how, Takeover::Reconstructed);
         assert_eq!(backup.Flags, "1");
         assert!(backup.PacUrl.is_none());
 
         let cur_global = conn(3, "localhost:1080", "");
-        let (backup, _) = decide_backup(None, &cur_global, 1080, None);
+        let (backup, _) = decide_backup(None, &cur_global, 1080, None, None);
         assert_eq!(backup.Flags, "1");
         assert!(backup.ProxyServer.is_none());
     }
@@ -718,7 +766,7 @@ mod tests {
             Flags: "9".into(),
             ..Default::default()
         };
-        let (backup, how) = decide_backup(Some(stored), &cur, 1080, Some("http://127.0.0.1:8090/pac"));
+        let (backup, how) = decide_backup(Some(stored), &cur, 1080, Some("http://127.0.0.1:8090/pac"), None);
         assert_eq!(how, Takeover::Recorded);
         assert_eq!(backup.ProxyServer.as_deref(), Some("new:1"));
     }
@@ -744,7 +792,7 @@ mod tests {
             PacUrl: Some("http://corp/pac".into()),
         };
         let current = conn(3, "localhost:1080", "");
-        let options = restore_options(&backup, &current, Some("localhost:1080"), Some(PAC));
+        let options = restore_options(&backup, &current, Some("localhost:1080"), Some(PAC), None);
         assert_eq!(
             options,
             vec![
@@ -769,7 +817,7 @@ mod tests {
         };
         // hash 不同也算我们的：只比较到路径
         let current = conn(5, "", "http://127.0.0.1:8090/pac?hash=old&secret=s");
-        let options = restore_options(&backup, &current, Some("localhost:1080"), Some(PAC));
+        let options = restore_options(&backup, &current, Some("localhost:1080"), Some(PAC), None);
         assert_eq!(
             options,
             vec![ConnOption::Flags(1), ConnOption::AutoConfigUrl(None)]
@@ -784,7 +832,7 @@ mod tests {
             ..Default::default()
         };
         let current = conn(1, "localhost:10800", "http://127.0.0.1:10800/pac");
-        let options = restore_options(&backup, &current, Some("localhost:1080"), Some(PAC));
+        let options = restore_options(&backup, &current, Some("localhost:1080"), Some(PAC), None);
         assert_eq!(options, vec![ConnOption::Flags(1)]);
     }
 
@@ -799,7 +847,7 @@ mod tests {
             autoconfig_url: Some(PAC.to_string()),
             ..original.clone()
         };
-        let options = restore_options(&backup, &applied, Some("localhost:1080"), Some(PAC));
+        let options = restore_options(&backup, &applied, Some("localhost:1080"), Some(PAC), None);
         assert_eq!(
             options,
             vec![
@@ -826,5 +874,56 @@ mod tests {
         let loaded = load_backup(&path).unwrap();
         assert_eq!(loaded.Flags, "3");
         assert!(loaded.BypassList.is_none());
+    }
+
+    /// 在线 PAC 模式下崩溃后重启：当前 PAC 正是配置的在线 PAC，且有上次接管的记录 → 沿用记录。
+    #[test]
+    fn takeover_recovers_the_recorded_backup_for_online_pac() {
+        let online = "https://example.com/pac?token=1";
+        let cur = conn(win::PROXY_TYPE_AUTO_PROXY_URL | win::PROXY_TYPE_DIRECT, "", online);
+        let stored = UserProxyBackup {
+            UserSettingsRecorded: true,
+            Flags: "1".into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            decide_backup(Some(stored.clone()), &cur, 1080, Some(PAC), Some(online)),
+            (stored, Takeover::Recovered)
+        );
+    }
+
+    /// 没有上次接管的记录：在线 PAC 可能正是用户自己的设置，照常记为用户原设置。
+    #[test]
+    fn takeover_records_an_online_pac_without_a_record() {
+        let online = "https://example.com/pac";
+        let cur = conn(5, "", online);
+        let (backup, how) = decide_backup(None, &cur, 1080, Some(PAC), Some(online));
+        assert_eq!(
+            (how, backup.PacUrl.as_deref()),
+            (Takeover::Recorded, Some(online))
+        );
+    }
+
+    /// 崩溃后以未启用状态重启：在线 PAC 残留也算我们的，会被恢复掉。
+    #[test]
+    fn stale_online_pac_is_recognized_as_ours() {
+        let cur = conn(5, "", "https://example.com/pac");
+        assert!(is_stale_ours(&cur, 1080, Some(PAC), Some("https://example.com/pac")));
+    }
+
+    /// 关闭代理：用户原本没有 PAC 时，我们写入的在线 PAC 地址要被清掉。
+    #[test]
+    fn restore_clears_our_online_pac_url_when_user_had_none() {
+        let backup = UserProxyBackup {
+            UserSettingsRecorded: true,
+            Flags: "1".into(),
+            ..Default::default()
+        };
+        let online = "https://example.com/pac";
+        let current = conn(5, "", online);
+        assert_eq!(
+            restore_options(&backup, &current, Some("localhost:1080"), Some(PAC), Some(online)),
+            vec![ConnOption::Flags(1), ConnOption::AutoConfigUrl(None)]
+        );
     }
 }

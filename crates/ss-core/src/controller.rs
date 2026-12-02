@@ -67,6 +67,19 @@ pub enum Command {
     UpdateOnlineConfig { url: String, quiet: bool },
     /// 更新全部订阅来源（结束时给一条汇总）；`quiet` 为真时连汇总也不提示（启动后的自动更新）
     UpdateAllOnlineConfig { quiet: bool },
+    /// 订阅下载任务的回报（仅控制器内部使用）：单个来源下载结束，回到命令循环里解析与重载。
+    /// `registered` 记下发起下载时该来源是否在列表里——下载期间被移除的就不再应用。
+    OnlineConfigDownloaded {
+        url: String,
+        quiet: bool,
+        registered: bool,
+        result: Result<Vec<u8>, FetchError>,
+    },
+    /// 订阅下载任务的回报（仅控制器内部使用）：「全部更新」各来源并发下载结束，按来源顺序逐个应用
+    OnlineConfigAllDownloaded {
+        results: Vec<(String, Result<Vec<u8>, FetchError>)>,
+        quiet: bool,
+    },
     /// 保存订阅来源列表（对应 C# `SaveOnlineConfigSource`）；新加进来的来源会立即更新
     SaveOnlineConfigSource(Vec<String>),
     /// 移除一个订阅来源及其服务器（对应 C# `RemoveOnlineConfig`）
@@ -557,13 +570,47 @@ impl CoreController {
                     .send(Event::ServersImported { count, legacy });
             }
             Command::UpdateOnlineConfig { url, quiet } => {
-                self.update_one_source(&url, quiet).await;
+                self.spawn_download(&url, quiet);
             }
             Command::UpdateAllOnlineConfig { quiet } => {
+                let fetcher = self.app.fetcher();
+                let sources = self.cfg.onlineConfigSource.clone();
+                let app = self.app.clone();
+                // 各来源并发下载；结束后按来源顺序回到命令循环
+                tokio::spawn(async move {
+                    let downloads = sources
+                        .iter()
+                        .map(|url| fetcher.fetch(url, SUBSCRIPTION_MAX_BYTES));
+                    let results = futures::future::join_all(downloads).await;
+                    app.send(Command::OnlineConfigAllDownloaded {
+                        results: sources.into_iter().zip(results).collect(),
+                        quiet,
+                    });
+                });
+            }
+            Command::OnlineConfigDownloaded {
+                url,
+                quiet,
+                registered,
+                result,
+            } => {
+                // 下载期间被移除的来源不再应用，否则它的服务器会去而复返
+                let removed = registered && !self.cfg.onlineConfigSource.contains(&url);
+                if removed {
+                    tracing::debug!("skipping the update of removed online config source {url}");
+                } else {
+                    self.apply_source_update(&url, result, quiet).await;
+                }
+            }
+            Command::OnlineConfigAllDownloaded { results, quiet } => {
                 let mut failed = Vec::new();
-                for url in self.cfg.onlineConfigSource.clone() {
+                for (url, result) in results {
+                    if !self.cfg.onlineConfigSource.contains(&url) {
+                        tracing::debug!("skipping the update of removed online config source {url}");
+                        continue;
+                    }
                     // 逐条只刷新窗口；提示由循环之后的汇总承担
-                    self.update_one_source(&url, true).await;
+                    self.apply_source_update(&url, result, true).await;
                     if matches!(
                         self.source_states.get(&url),
                         Some((_, SourceStatus::Failed { .. }))
@@ -581,7 +628,7 @@ impl CoreController {
                 self.save_and_publish().await;
                 // 新加进来的来源立即更新（C# 不更新，这里是有意改进）
                 for url in sources.iter().filter(|url| !previous.contains(url)) {
-                    self.update_one_source(url, false).await;
+                    self.spawn_download(url, false);
                 }
             }
             Command::RemoveOnlineConfig(url) => {
@@ -706,9 +753,35 @@ impl CoreController {
     // SIP008 订阅
     // -----------------------------------------------------------------------
 
-    /// 更新一个来源并广播结果（单条命令与"全部更新"共用）。
-    async fn update_one_source(&mut self, url: &str, quiet: bool) {
-        let result = self.update_online_config(url).await;
+    /// 订阅下载放到独立任务：命令循环不等网络（一次下载最长 60 秒，期间切换代理、选服务器、
+    /// 退出都要照常处理），下载结束后用一条命令回到循环里解析与重载。
+    fn spawn_download(&self, url: &str, quiet: bool) {
+        let fetcher = self.app.fetcher();
+        let app = self.app.clone();
+        let registered = self.cfg.onlineConfigSource.iter().any(|s| s == url);
+        let url = url.to_string();
+        tokio::spawn(async move {
+            let result = fetcher.fetch(&url, SUBSCRIPTION_MAX_BYTES).await;
+            app.send(Command::OnlineConfigDownloaded {
+                url,
+                quiet,
+                registered,
+                result,
+            });
+        });
+    }
+
+    /// 下载已结束的来源：解析、整组替换、按需重载并广播结果（单条命令与"全部更新"共用）。
+    async fn apply_source_update(
+        &mut self,
+        url: &str,
+        downloaded: Result<Vec<u8>, FetchError>,
+        quiet: bool,
+    ) {
+        let result = match downloaded {
+            Ok(body) => self.update_online_config(url, &body).await,
+            Err(error) => Err(OnlineConfigError::Fetch(error)),
+        };
         if let Err(error) = &result {
             tracing::warn!("failed to update online config source {url}: {error}");
             self.source_states.insert(
@@ -726,13 +799,15 @@ impl CoreController {
     }
 
     /// 对应 C# `UpdateOnlineConfigInternal` + `UpdateOnlineConfig`：
-    /// 下载并解析，整组替换后按 host:port 找回选中项（找不到回到第 0 台）。
+    /// 解析已下载的订阅，整组替换后按 host:port 找回选中项（找不到回到第 0 台）。
     /// 只有选中服务器的定义变了才重启引擎（C# 每次更新都重启）。
     /// 策略模式下保持 `index == -1` 不改回单服，直接整池重载策略引擎。
-    async fn update_online_config(&mut self, url: &str) -> Result<usize, OnlineConfigError> {
-        let fetcher = Fetcher::new(&self.cfg, self.app.engine_port());
-        let body = fetcher.fetch(url, SUBSCRIPTION_MAX_BYTES).await?;
-        let fresh = subscription::parse_subscription(&body)?;
+    async fn update_online_config(
+        &mut self,
+        url: &str,
+        body: &[u8],
+    ) -> Result<usize, OnlineConfigError> {
+        let fresh = subscription::parse_subscription(body)?;
 
         let previous = self.cfg.current_server().cloned();
         let count = fresh.servers.len();
@@ -862,6 +937,7 @@ impl CoreController {
                 // 尚未配置服务器（首次运行，或用户还没填地址）：这是正常的初始状态而不是错误。
                 // 本地代理先不启动，等配置保存后再起；C# 版在此处同样不报错。
                 let unconfigured = current.is_unconfigured();
+                let mut plugin_failed = false;
                 let endpoint: Option<SocketAddr> = if unconfigured {
                     tracing::info!(
                         "no server configured yet; the local proxy stays off until one is saved"
@@ -879,13 +955,15 @@ impl CoreController {
                                 plugin: current.plugin.clone(),
                                 source,
                             });
+                            plugin_failed = true;
                             None
                         }
                     }
                 };
 
-                // 引擎
-                if !unconfigured {
+                // 引擎。插件起不来就不启动：带着插件配置的服务器若直连，本应经插件
+                // 混淆的握手会被直接发往服务器（C# 在这里抛异常，整个重载中止）
+                if !unconfigured && !plugin_failed {
                     match SsEngine::start(&self.cfg, endpoint).await {
                         Ok(engine) => {
                             let flow_stat = engine.flow_stat();
