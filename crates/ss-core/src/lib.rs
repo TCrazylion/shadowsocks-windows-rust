@@ -30,6 +30,7 @@ pub mod startup;
 pub mod strategy;
 pub mod subscription;
 pub mod sysproxy;
+pub mod update;
 
 pub const APP_NAME: &str = "Shadowsocks Rust";
 /// 显示用版本（托盘提示、日志）。

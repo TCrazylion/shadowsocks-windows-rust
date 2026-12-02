@@ -18,14 +18,15 @@ use tokio::sync::broadcast::error::RecvError;
 use tokio::sync::mpsc;
 
 use ss_core::config::GuiConfig;
-use ss_core::controller::{AppHandle, Command, Event, OnlineConfigError};
+use ss_core::controller::{AppHandle, Command, Event, OnlineConfigError, UpdateDownloadError};
 use ss_core::qrcode::QrPayloadKind;
+use ss_core::update::{Release, UpdateCheck, UpdateCheckError};
 
 use crate::i18n;
 use crate::windows::{
     config_window::ConfigWindow, forward_proxy_window::ForwardProxyWindow,
     hotkey_window::HotkeyWindow, log_window::LogWindow, online_config_window::OnlineConfigWindow,
-    share_window::ShareWindow,
+    share_window::ShareWindow, update_window::UpdateWindow,
 };
 
 /// 托盘线程发往 GPUI 主线程的命令。
@@ -80,6 +81,7 @@ pub enum WindowKind {
     ForwardProxy,
     Hotkey,
     Share,
+    Update,
 }
 
 /// 全局应用模型（GPUI Entity）。
@@ -92,6 +94,8 @@ pub struct AppModel {
     pub forward_proxy_window: Option<AnyWindowHandle>,
     pub hotkey_window: Option<AnyWindowHandle>,
     pub share_window: Option<AnyWindowHandle>,
+    pub update_window: Option<AnyWindowHandle>,
+    pub update_view: Option<Entity<UpdateWindow>>,
     /// 监听窗口关闭；Subscription 被 drop 即取消，必须一直持有
     _on_window_closed: Subscription,
 }
@@ -117,6 +121,8 @@ impl AppModel {
             forward_proxy_window: None,
             hotkey_window: None,
             share_window: None,
+            update_window: None,
+            update_view: None,
             _on_window_closed: on_window_closed,
         }
     }
@@ -129,6 +135,7 @@ impl AppModel {
             WindowKind::ForwardProxy => self.forward_proxy_window,
             WindowKind::Hotkey => self.hotkey_window,
             WindowKind::Share => self.share_window,
+            WindowKind::Update => self.update_window,
         }
     }
 
@@ -140,6 +147,7 @@ impl AppModel {
             WindowKind::ForwardProxy => self.forward_proxy_window = handle,
             WindowKind::Hotkey => self.hotkey_window = handle,
             WindowKind::Share => self.share_window = handle,
+            WindowKind::Update => self.update_window = handle,
         }
     }
 
@@ -167,6 +175,10 @@ impl AppModel {
         }
         if is(&self.share_window) {
             self.share_window = None;
+        }
+        if is(&self.update_window) {
+            self.update_window = None;
+            self.update_view = None;
         }
     }
 }
@@ -311,6 +323,12 @@ async fn handle_event(event: Event, cx: &mut AsyncApp) -> bool {
         Event::OnlineConfigUpdateAllDone { failed, quiet } => {
             cx.update(|cx| online_config_update_all_done(cx, failed, quiet));
         }
+        Event::UpdateChecked { result, quiet } => {
+            cx.update(|cx| handle_update_checked(cx, result, quiet));
+        }
+        Event::UpdateDownloadFinished { result } => {
+            cx.update(|cx| handle_update_download_finished(cx, result));
+        }
         Event::Errored(error) => {
             cx.update(|cx| show_error(cx, i18n::error_message(&error)));
         }
@@ -363,6 +381,30 @@ pub(crate) fn open_share_window(cx: &mut App) -> Option<AnyWindowHandle> {
         share_window_options(),
         |app, model, window, cx| cx.new(|cx| ShareWindow::new(app, model, window, cx)),
     )
+}
+
+pub(crate) fn open_update_window(cx: &mut App, release: Release) -> Option<AnyWindowHandle> {
+    let model = model();
+    if let Some(old_handle) = model.read(cx).handle(WindowKind::Update) {
+        let _ = old_handle.update(cx, |_, window, _| window.remove_window());
+    }
+    let app = model.read(cx).app.clone();
+    match gpui_kit::open_window(update_window_options(), cx, |window, cx| {
+        cx.new(|cx| UpdateWindow::new(app, release, window, cx))
+    }) {
+        Ok((handle, view)) => {
+            model.update(cx, |model, cx| {
+                model.set_handle(WindowKind::Update, Some(handle));
+                model.update_view = Some(view);
+                cx.notify();
+            });
+            Some(handle)
+        }
+        Err(e) => {
+            tracing::error!("failed to open update window: {e}");
+            None
+        }
+    }
 }
 
 pub(crate) fn open_online_config_window(cx: &mut App) -> Option<AnyWindowHandle> {
@@ -497,6 +539,53 @@ fn online_config_update_all_done(cx: &mut App, failed: Vec<String>, quiet: bool)
         Notification::error(t!("online.update_all_failure", urls = failed.join("\n")).to_string())
     };
     notify_online_config_window(cx, note);
+}
+
+fn handle_update_checked(
+    cx: &mut App,
+    result: Result<UpdateCheck, UpdateCheckError>,
+    quiet: bool,
+) {
+    match result {
+        Ok(UpdateCheck::Available(release)) => {
+            open_update_window(cx, *release);
+        }
+        Ok(UpdateCheck::UpToDate) => {
+            if !quiet {
+                if let Some(handle) = open_config_window(cx) {
+                    let _ = handle.update(cx, |_, window, cx| {
+                        show_dialog(window, cx, t!("update.title"), t!("update.up_to_date"));
+                    });
+                }
+            }
+        }
+        Err(err) => {
+            if !quiet {
+                show_error(cx, i18n::update_check_error_message(&err));
+            }
+        }
+    }
+}
+
+fn handle_update_download_finished(
+    cx: &mut App,
+    result: Result<std::path::PathBuf, UpdateDownloadError>,
+) {
+    let model = model();
+    match result {
+        Ok(path) => {
+            if let Some(handle) = model.read(cx).update_window {
+                let _ = handle.update(cx, |_, window, _| window.remove_window());
+            }
+            reveal_in_explorer(&path);
+        }
+        Err(err) => {
+            if let Some(view) = model.read(cx).update_view.clone() {
+                view.update(cx, |win, cx| win.set_downloading(false, cx));
+            }
+            show_error(cx, i18n::update_download_error_message(&err));
+        }
+    }
 }
 
 /// 让"在线配置"窗口重新渲染（来源状态变了）。
@@ -895,6 +984,21 @@ pub fn online_config_window_options() -> WindowOptions {
         window_min_size: Some(size(px(480.), px(360.))),
         titlebar: Some(TitlebarOptions {
             title: Some(t!("online.title").to_string().into()),
+            ..TitleBar::title_bar_options()
+        }),
+        ..TitleBar::window_options()
+    }
+}
+
+pub fn update_window_options() -> WindowOptions {
+    WindowOptions {
+        window_bounds: Some(WindowBounds::Windowed(Bounds {
+            origin: point(px(440.), px(220.)),
+            size: size(px(540.), px(420.)),
+        })),
+        window_min_size: Some(size(px(460.), px(340.))),
+        titlebar: Some(TitlebarOptions {
+            title: Some(t!("update.title").to_string().into()),
             ..TitleBar::title_bar_options()
         }),
         ..TitleBar::window_options()

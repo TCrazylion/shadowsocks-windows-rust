@@ -25,6 +25,7 @@ tray.copy_local_pac_url: Copy Local PAC URL
 tray.secure_local_pac: Secure Local PAC
 tray.edit_local_pac_file: Edit Local PAC File...
 tray.edit_user_rule_file: Edit User Rule File...
+tray.regen_pac_on_update: Regenerate PAC on Update
 tray.allow_lan: Allow other Devices to connect
 tray.auto_start: Start on Boot
 tray.associate_ss_links: "Associate ss:// Links"
@@ -32,6 +33,10 @@ tray.edit_hotkeys: Edit Hotkeys...
 tray.show_logs: Show Logs...
 tray.verbose_logging: Verbose Logging
 tray.show_plugin_output: Show Plugin Output
+tray.updates_menu: Updates...
+tray.check_update: Check for Updates
+tray.auto_check_update: Check for Updates at Startup
+tray.check_prerelease: Check Pre-release Version
 tray.quit: Quit
 tray.more_servers: "... %{max} shown, %{total} in total"
 tray.tooltip_running: "Running: Port %{port}"
@@ -199,3 +204,18 @@ error.fetch_other: "Download failed: %{message}"
 error.sub_not_json: The response is neither JSON nor a base64 ss:// list
 error.sub_invalid_server: "A server entry has invalid fields: %{message}"
 error.sub_empty: No server found in the response
+error.update_disabled: Update checking is not enabled
+error.update_bad_feed: "Invalid release feed: %{message}"
+error.update_no_zip_asset: No .zip archive found in this release
+error.update_download_failed: "Failed to download update: %{message}"
+
+# ---- 更新提示窗口 ----
+update.title: Software Update
+update.new_version_heading: "New version %{version} is available"
+update.no_release_notes: No release notes provided.
+update.no_zip_asset: No .zip archive available in this release.
+update.action_update: Update
+update.downloading: Downloading...
+update.action_skip: Skip This Version
+update.action_later: Later
+update.up_to_date: You are already using the latest version.

@@ -75,6 +75,7 @@ const ID_SECURE_PAC: &str = "secure_pac";
 const ID_EDIT_PAC_FILE: &str = "edit_pac_file";
 const ID_EDIT_USER_RULE: &str = "edit_user_rule";
 const ID_EDIT_ONLINE_PAC: &str = "edit_online_pac";
+const ID_REGEN_PAC_ON_UPDATE: &str = "regen_pac_on_update";
 const ID_FORWARD_PROXY: &str = "forward_proxy";
 const ID_ONLINE_CONFIG: &str = "online_config";
 const ID_SHARE_LAN: &str = "share_lan";
@@ -84,6 +85,9 @@ const ID_EDIT_HOTKEYS: &str = "edit_hotkeys";
 const ID_SHOW_LOGS: &str = "show_logs";
 const ID_VERBOSE_LOG: &str = "verbose_log";
 const ID_PLUGIN_OUTPUT: &str = "plugin_output";
+const ID_CHECK_UPDATE: &str = "check_update";
+const ID_AUTO_CHECK_UPDATE: &str = "auto_check_update";
+const ID_CHECK_PRERELEASE: &str = "check_prerelease";
 const ID_QUIT: &str = "quit";
 /// 服务器条目 id 前缀："srv-<index>"
 const ID_SERVER_PREFIX: &str = "srv-";
@@ -403,6 +407,11 @@ fn is_light_theme() -> bool {
 // 菜单与状态
 // ---------------------------------------------------------------------------
 
+struct UpdateMenuHandles {
+    auto_check_update: CheckMenuItem,
+    check_prerelease: CheckMenuItem,
+}
+
 struct TrayMenuHandles {
     proxy_disable: CheckMenuItem,
     proxy_pac: CheckMenuItem,
@@ -412,11 +421,13 @@ struct TrayMenuHandles {
     pac_online: CheckMenuItem,
     edit_online_pac: MenuItem,
     secure_pac: CheckMenuItem,
+    regen_pac_on_update: CheckMenuItem,
     share_lan: CheckMenuItem,
     auto_start: CheckMenuItem,
     protocol_assoc: CheckMenuItem,
     verbose_log: CheckMenuItem,
     plugin_output: CheckMenuItem,
+    update: Option<UpdateMenuHandles>,
 }
 
 struct IconVariants {
@@ -611,6 +622,13 @@ fn run_tray(app: AppHandle) {
     let copy_pac_url = MenuItem::with_id(ID_COPY_PAC_URL, t!("tray.copy_local_pac_url"), true, None);
     let edit_online_pac =
         MenuItem::with_id(ID_EDIT_ONLINE_PAC, t!("tray.edit_online_pac_url"), true, None);
+    let regen_pac_on_update = CheckMenuItem::with_id(
+        ID_REGEN_PAC_ON_UPDATE,
+        t!("tray.regen_pac_on_update"),
+        true,
+        cfg.regeneratePacOnUpdate,
+        None,
+    );
     let pac_menu = Submenu::with_id("pac", t!("tray.pac_menu"), true);
     let _ = pac_menu.append(&pac_local);
     let _ = pac_menu.append(&pac_online);
@@ -620,6 +638,7 @@ fn run_tray(app: AppHandle) {
     let _ = pac_menu.append(&secure_pac);
     let _ = pac_menu.append(&copy_pac_url);
     let _ = pac_menu.append(&edit_online_pac);
+    let _ = pac_menu.append(&regen_pac_on_update);
 
     // ---- 正向代理设置（位置同 C#：PAC 之后、在线配置之前）----
     let forward_proxy = MenuItem::with_id(ID_FORWARD_PROXY, t!("tray.forward_proxy"), true, None);
@@ -676,6 +695,32 @@ fn run_tray(app: AppHandle) {
     let _ = menu.append(&show_logs);
     let _ = menu.append(&verbose_log);
     let _ = menu.append(&plugin_output);
+    let update_handles = if ss_core::update::update_check_enabled() {
+        let check_update = MenuItem::with_id(ID_CHECK_UPDATE, t!("tray.check_update"), true, None);
+        let auto_check_update = CheckMenuItem::with_id(
+            ID_AUTO_CHECK_UPDATE,
+            t!("tray.auto_check_update"),
+            true,
+            cfg.autoCheckUpdate,
+            None,
+        );
+        let check_prerelease = CheckMenuItem::with_id(
+            ID_CHECK_PRERELEASE,
+            t!("tray.check_prerelease"),
+            true,
+            cfg.checkPreRelease,
+            None,
+        );
+        let update_menu = Submenu::with_id("update", t!("tray.updates_menu"), true);
+        let _ = update_menu.append_items(&[&check_update, &auto_check_update, &check_prerelease]);
+        let _ = menu.append(&update_menu);
+        Some(UpdateMenuHandles {
+            auto_check_update,
+            check_prerelease,
+        })
+    } else {
+        None
+    };
     let _ = menu.append(&PredefinedMenuItem::separator());
     let _ = menu.append(&quit_item);
 
@@ -702,11 +747,13 @@ fn run_tray(app: AppHandle) {
             pac_online,
             edit_online_pac,
             secure_pac,
+            regen_pac_on_update,
             share_lan,
             auto_start,
             protocol_assoc,
             verbose_log,
             plugin_output,
+            update: update_handles,
         },
         edit_pac_file,
         edit_user_rule,
@@ -826,9 +873,14 @@ fn refresh(state: &SharedTray) {
     menu.secure_pac.set_enabled(local_only);
     menu.edit_online_pac.set_enabled(cfg.useOnlinePac);
     menu.secure_pac.set_checked(cfg.secureLocalPac);
+    menu.regen_pac_on_update.set_checked(cfg.regeneratePacOnUpdate);
     menu.share_lan.set_checked(cfg.shareOverLan);
     menu.verbose_log.set_checked(cfg.isVerboseLogging);
     menu.plugin_output.set_checked(cfg.showPluginOutput);
+    if let Some(update) = &menu.update {
+        update.auto_check_update.set_checked(cfg.autoCheckUpdate);
+        update.check_prerelease.set_checked(cfg.checkPreRelease);
+    }
     let exe = std::env::current_exe().unwrap_or_default();
     menu.auto_start.set_checked(ss_core::startup::is_auto_start(&exe));
     menu.protocol_assoc
@@ -915,6 +967,10 @@ fn handle_menu_event(state: &SharedTray, id: &str) {
             let secure = !app.snapshot().secureLocalPac;
             app.send(Command::SetSecureLocalPac(secure));
         }
+        ID_REGEN_PAC_ON_UPDATE => {
+            let regen = !app.snapshot().regeneratePacOnUpdate;
+            app.send(Command::SetRegeneratePacOnUpdate(regen));
+        }
         ID_EDIT_PAC_FILE => {
             // 对应 TouchPACFile + FileReadyToOpen：文件不存在先生成
             let dir = ss_core::working_dir();
@@ -961,6 +1017,15 @@ fn handle_menu_event(state: &SharedTray, id: &str) {
         ID_PLUGIN_OUTPUT => {
             let show = !app.snapshot().showPluginOutput;
             app.send(Command::SetShowPluginOutput(show));
+        }
+        ID_CHECK_UPDATE => app.send(Command::CheckUpdate { quiet: false }),
+        ID_AUTO_CHECK_UPDATE => {
+            let enabled = !app.snapshot().autoCheckUpdate;
+            app.send(Command::SetAutoCheckUpdate(enabled));
+        }
+        ID_CHECK_PRERELEASE => {
+            let enabled = !app.snapshot().checkPreRelease;
+            app.send(Command::SetCheckPreRelease(enabled));
         }
         ID_QUIT => app.send(Command::Quit),
         _ => {

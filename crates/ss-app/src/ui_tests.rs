@@ -1193,3 +1193,82 @@ fn scanned_qr_result_handles_http_ss_invalid_and_none(cx: &mut TestAppContext) {
     );
 }
 
+#[gpui_kit::test]
+fn update_window_skip_persists_tag_and_download_guards_zip_asset(cx: &mut TestAppContext) {
+    use crate::windows::update_window::UpdateWindow;
+    use ss_core::update::{Release, ReleaseAsset};
+
+    let _serial = serial();
+    let dir = tempfile::tempdir().unwrap();
+    let (_runtime, app) = start_controller(dir.path());
+    cx.update(gpui_kit::init);
+
+    let with_zip = Release {
+        tag_name: "4.5.0".into(),
+        prerelease: false,
+        body: "plain text release notes".into(),
+        assets: vec![ReleaseAsset {
+            name: "Shadowsocks-4.5.0.zip".into(),
+            url: "http://127.0.0.1:1/Shadowsocks-4.5.0.zip".into(),
+            size: Some(1024),
+        }],
+    };
+    let without_zip = Release {
+        tag_name: "4.5.1".into(),
+        prerelease: false,
+        body: String::new(),
+        assets: Vec::new(),
+    };
+
+    // A1: trigger_skip 更新 skippedUpdateVersion
+    let (h_skip, v_skip) = cx.update(|cx| {
+        gpui_kit::open_window(
+            crate::bridge::update_window_options(),
+            cx,
+            |window, cx| cx.new(|cx| UpdateWindow::new(app.clone(), with_zip.clone(), window, cx)),
+        )
+        .expect("open update window for skip")
+    });
+    cx.update_window(h_skip, |_, window, cx| {
+        window.render_frame(cx);
+        v_skip.update(cx, |win, cx| win.trigger_skip(window, cx));
+    })
+    .unwrap();
+    wait_until(|| app.snapshot().skippedUpdateVersion == "4.5.0");
+    assert_eq!(app.snapshot().skippedUpdateVersion, "4.5.0");
+
+    // A2a: 有 .zip 附件时 trigger_update 进入 downloading
+    let (h_zip, v_zip) = cx.update(|cx| {
+        gpui_kit::open_window(
+            crate::bridge::update_window_options(),
+            cx,
+            |window, cx| cx.new(|cx| UpdateWindow::new(app.clone(), with_zip.clone(), window, cx)),
+        )
+        .expect("open update window with zip")
+    });
+    cx.update_window(h_zip, |_, window, cx| {
+        window.render_frame(cx);
+        v_zip.update(cx, |win, cx| win.trigger_update(window, cx));
+        assert!(v_zip.read(cx).is_downloading());
+    })
+    .unwrap();
+
+    // A2b: 无 .zip 附件时 trigger_update 保持 downloading == false
+    let (h_no_zip, v_no_zip) = cx.update(|cx| {
+        gpui_kit::open_window(
+            crate::bridge::update_window_options(),
+            cx,
+            |window, cx| {
+                cx.new(|cx| UpdateWindow::new(app.clone(), without_zip.clone(), window, cx))
+            },
+        )
+        .expect("open update window without zip")
+    });
+    cx.update_window(h_no_zip, |_, window, cx| {
+        window.render_frame(cx);
+        v_no_zip.update(cx, |win, cx| win.trigger_update(window, cx));
+        assert!(!v_no_zip.read(cx).is_downloading());
+    })
+    .unwrap();
+}
+

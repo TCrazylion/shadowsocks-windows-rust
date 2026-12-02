@@ -23,9 +23,13 @@ use crate::ssengine::{BalancingScheduleOptions, EngineStartError, ServerEndpoint
 use crate::strategy::LoadStrategy;
 use crate::subscription::{self, ParseError, Usage};
 use crate::sysproxy::SystemProxyManager;
+use crate::update::{self, Release, UpdateCheck, UpdateCheckError};
 
 /// 启动后延迟多久自动更新全部订阅来源（对应 C# 的 10 秒）。
 pub const AUTO_UPDATE_DELAY: Duration = Duration::from_secs(10);
+
+/// 启动后延迟多久自动检查软件更新（对应 C# 的 3 秒）。
+pub const AUTO_CHECK_UPDATE_DELAY: Duration = Duration::from_secs(3);
 
 // ---------------------------------------------------------------------------
 // 命令与事件
@@ -75,6 +79,18 @@ pub enum Command {
     FirstRunDone,
     /// 从文本（剪贴板）导入 ss:// URL，追加到列表并选中新导入的第一个
     ImportServersFromText(String),
+    /// 检查软件更新；`quiet` 为真时无更新或出错不弹窗
+    CheckUpdate { quiet: bool },
+    /// 跳过指定版本的更新提示
+    SkipUpdateVersion(String),
+    /// 自动检查更新开关
+    SetAutoCheckUpdate(bool),
+    /// 检查测试版更新开关
+    SetCheckPreRelease(bool),
+    /// 升级时自动重新生成 PAC 开关
+    SetRegeneratePacOnUpdate(bool),
+    /// 下载指定 Release 的 `.zip` 附件
+    DownloadUpdate(Box<Release>),
     /// 请求退出：停止一切并广播 QuitReady
     Quit,
 }
@@ -109,6 +125,15 @@ pub enum OnlineConfigError {
     Parse(#[from] ParseError),
 }
 
+/// 更新附件下载失败原因。文案由界面层翻译。
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum UpdateDownloadError {
+    #[error("no .zip asset found in release")]
+    NoZipAsset,
+    #[error("download failed: {0}")]
+    Failed(String),
+}
+
 /// 一个订阅来源最近一次更新的结果。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SourceStatus {
@@ -141,6 +166,15 @@ pub enum Event {
     },
     /// 全部订阅来源更新结束，`failed` 为失败的来源；`quiet` 为真时界面不提示
     OnlineConfigUpdateAllDone { failed: Vec<String>, quiet: bool },
+    /// 更新检查结果；`quiet` 为真时无更新或出错不弹窗
+    UpdateChecked {
+        result: Result<UpdateCheck, UpdateCheckError>,
+        quiet: bool,
+    },
+    /// 更新附件下载结果
+    UpdateDownloadFinished {
+        result: Result<PathBuf, UpdateDownloadError>,
+    },
     /// 需要用户关注的错误（对应 C# controller_Errored 弹窗）
     Errored(AppError),
     /// 一切已停止，可以退出进程
@@ -259,6 +293,8 @@ pub struct CoreController {
     pac_watch_alive: bool,
     /// 启动后延迟自动更新订阅的任务；退出时取消
     auto_update_task: Option<tokio::task::AbortHandle>,
+    /// 启动后延迟自动检查更新的任务；退出时取消
+    auto_check_update_task: Option<tokio::task::AbortHandle>,
 }
 
 impl CoreController {
@@ -320,6 +356,7 @@ impl CoreController {
             pac_file_changed: pac_rx,
             pac_watch_alive: false,
             auto_update_task: None,
+            auto_check_update_task: None,
         };
 
         // 对应 ShadowsocksController.Start() → Reload()
@@ -345,6 +382,24 @@ impl CoreController {
                 }
             });
             controller.auto_update_task = Some(timer.abort_handle());
+        }
+
+        // 启动后延迟自动检查更新（仅在启用更新源、非首次运行且开关打开时派生）
+        if controller.cfg.autoCheckUpdate
+            && !controller.cfg.firstRun
+            && update::update_check_enabled()
+        {
+            let timer = tokio::spawn({
+                let app = app.clone();
+                async move {
+                    tokio::time::sleep(AUTO_CHECK_UPDATE_DELAY).await;
+                    if !app.is_quitting() {
+                        tracing::info!("auto-checking for updates");
+                        app.send(Command::CheckUpdate { quiet: true });
+                    }
+                }
+            });
+            controller.auto_check_update_task = Some(timer.abort_handle());
         }
 
         tokio::spawn(async move {
@@ -557,9 +612,86 @@ impl CoreController {
                 self.reload_or_report().await;
                 self.save_and_publish().await;
             }
+            Command::SkipUpdateVersion(tag) => {
+                self.cfg.skippedUpdateVersion = tag;
+                self.save_and_publish().await;
+            }
+            Command::SetAutoCheckUpdate(v) => {
+                self.cfg.autoCheckUpdate = v;
+                self.save_and_publish().await;
+            }
+            Command::SetCheckPreRelease(v) => {
+                self.cfg.checkPreRelease = v;
+                self.save_and_publish().await;
+            }
+            Command::SetRegeneratePacOnUpdate(v) => {
+                self.cfg.regeneratePacOnUpdate = v;
+                self.save_and_publish().await;
+            }
+            Command::CheckUpdate { quiet } => {
+                if !update::update_check_enabled() {
+                    if !quiet {
+                        let _ = self.app.events.send(Event::UpdateChecked {
+                            result: Err(UpdateCheckError::Disabled),
+                            quiet: false,
+                        });
+                    }
+                } else {
+                    let fetcher = self.app.fetcher();
+                    let skipped = self.cfg.skippedUpdateVersion.clone();
+                    let prerelease = self.cfg.checkPreRelease;
+                    let events = self.app.events.clone();
+                    tokio::spawn(async move {
+                        let result = update::check_for_update(
+                            &fetcher,
+                            update::RELEASE_FEED_URL,
+                            crate::CONFIG_VERSION,
+                            &skipped,
+                            prerelease,
+                        )
+                        .await;
+                        match &result {
+                            Ok(UpdateCheck::Available(rel)) => {
+                                tracing::info!("update available: {}", rel.tag_name);
+                            }
+                            Ok(UpdateCheck::UpToDate) => {
+                                tracing::info!("application is up to date");
+                            }
+                            Err(e) => {
+                                tracing::warn!("update check failed: {e}");
+                            }
+                        }
+                        let _ = events.send(Event::UpdateChecked { result, quiet });
+                    });
+                }
+            }
+            Command::DownloadUpdate(release) => {
+                let Some(asset) = update::zip_asset(&release).cloned() else {
+                    let _ = self.app.events.send(Event::UpdateDownloadFinished {
+                        result: Err(UpdateDownloadError::NoZipAsset),
+                    });
+                    return true;
+                };
+                let fetcher = self.app.fetcher();
+                let dir = self.dir.clone();
+                let events = self.app.events.clone();
+                tokio::spawn(async move {
+                    let result = match update::download_asset(&fetcher, &dir, &asset).await {
+                        Ok(path) => Ok(path),
+                        Err(e) => {
+                            tracing::warn!("update download failed: {e}");
+                            Err(UpdateDownloadError::Failed(e.to_string()))
+                        }
+                    };
+                    let _ = events.send(Event::UpdateDownloadFinished { result });
+                });
+            }
             Command::Quit => {
                 self.app.quitting.store(true, Ordering::Release);
                 if let Some(task) = self.auto_update_task.take() {
+                    task.abort();
+                }
+                if let Some(task) = self.auto_check_update_task.take() {
                     task.abort();
                 }
                 self.shutdown().await;
@@ -1083,6 +1215,102 @@ mod tests {
             ),
             ("Ctrl+Alt+A", true, "Ctrl+Alt+A", true, before_ptr)
         );
+
+        app.send(Command::Quit);
+        loop {
+            match tokio::time::timeout(Duration::from_secs(5), rx.recv())
+                .await
+                .expect("wait for quit")
+                .expect("event channel open")
+            {
+                Event::QuitReady => break,
+                _ => continue,
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn update_settings_persist_without_reload_and_disabled_check_or_missing_zip_reports_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let (pac_port, local_port) = free_port_pair();
+        let cfg = GuiConfig {
+            enabled: false,
+            localPort: local_port,
+            pacPort: pac_port,
+            index: 0,
+            configs: vec![Server {
+                server: "127.0.0.1".into(),
+                password: "secret".into(),
+                remarks: "s0".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+
+        let log_buffer = crate::logging::init(dir.path(), false);
+        let (app, startup_err) = CoreController::start_with_auto_update_delay(
+            dir.path().to_path_buf(),
+            cfg,
+            log_buffer,
+            Duration::from_secs(3600),
+        )
+        .await;
+        assert!(startup_err.is_none(), "startup error: {startup_err:?}");
+
+        let mut rx = app.subscribe();
+        let before_ptr = app.flow_stat_ptr();
+
+        app.send(Command::SetRegeneratePacOnUpdate(false));
+        let _ = next_config_changed(&mut rx).await;
+        app.send(Command::SetAutoCheckUpdate(false));
+        let _ = next_config_changed(&mut rx).await;
+        app.send(Command::SetCheckPreRelease(true));
+        let _ = next_config_changed(&mut rx).await;
+        app.send(Command::SkipUpdateVersion("9.9.9".into()));
+        let _ = next_config_changed(&mut rx).await;
+
+        let persisted = GuiConfig::load(dir.path());
+        assert_eq!(
+            (
+                persisted.regeneratePacOnUpdate,
+                persisted.autoCheckUpdate,
+                persisted.checkPreRelease,
+                persisted.skippedUpdateVersion.as_str(),
+                app.flow_stat_ptr(),
+            ),
+            (false, false, true, "9.9.9", before_ptr)
+        );
+
+        app.send(Command::CheckUpdate { quiet: false });
+        let checked = loop {
+            match tokio::time::timeout(Duration::from_secs(5), rx.recv())
+                .await
+                .expect("wait for UpdateChecked")
+                .expect("event channel open")
+            {
+                Event::UpdateChecked { result, quiet } => break (result, quiet),
+                _ => continue,
+            }
+        };
+        assert_eq!(checked, (Err(UpdateCheckError::Disabled), false));
+
+        app.send(Command::DownloadUpdate(Box::new(Release {
+            tag_name: "9.9.9".into(),
+            prerelease: false,
+            body: String::new(),
+            assets: Vec::new(),
+        })));
+        let download_res = loop {
+            match tokio::time::timeout(Duration::from_secs(5), rx.recv())
+                .await
+                .expect("wait for UpdateDownloadFinished")
+                .expect("event channel open")
+            {
+                Event::UpdateDownloadFinished { result } => break result,
+                _ => continue,
+            }
+        };
+        assert_eq!(download_res, Err(UpdateDownloadError::NoZipAsset));
 
         app.send(Command::Quit);
         loop {
