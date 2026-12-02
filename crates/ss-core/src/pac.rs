@@ -22,6 +22,7 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::watch;
 
 use crate::config::GuiConfig;
+use crate::ssengine::{effective_ipv6, listen_addresses};
 
 pub const PAC_FILE: &str = "pac.txt";
 pub const USER_RULE_FILE: &str = "user-rule.txt";
@@ -145,9 +146,11 @@ pub fn validate_pac_url(input: &str) -> Result<String, PacUrlError> {
     }
 }
 
-/// 对应 `PACServer::UpdatePACURL`。
+/// 对应 `PACServer::UpdatePACURL`。主机与 PAC 服务的实际监听一致：
+/// 只有"IPv6 开启且系统有可用 IPv6"时输出 `[::1]`（共享模式下 PAC 服务监听
+/// 双栈 `[::]`，`[::1]` 同样可达），否则输出 `127.0.0.1`。
 pub fn pac_url(cfg: &GuiConfig, content: &str, secret: Option<&str>) -> String {
-    let host = if cfg.isIPv6Enabled { "[::1]" } else { "127.0.0.1" };
+    let host = if effective_ipv6(cfg) { "[::1]" } else { "127.0.0.1" };
     let hash = content_hash(content);
     match secret.filter(|_| cfg.secureLocalPac) {
         Some(s) => format!("http://{host}:{}/{RESOURCE_NAME}?hash={hash}&secret={s}", cfg.pacPort),
@@ -181,19 +184,26 @@ pub struct PacServer {
 impl PacServer {
     /// 启动 PAC HTTP 服务与 pac.txt 轮询。需在 tokio 运行时上下文中调用。
     ///
+    /// 监听地址与本地代理共用 [`crate::ssengine::listen_addresses`] 的判定：
+    /// IPv6 关闭时与旧版一致；开启且未共享时在 `127.0.0.1` 与 `[::1]` 上都提供服务；
+    /// 开启且共享时只在 `[::]` 上提供一个双栈监听。
+    ///
     /// `content_changed`：pac.txt 内容变化时收到新内容（controller 借此刷新
     /// PAC URL 与系统代理设置），对应 C# 的 `PACFileChanged` 事件。
-    pub fn start(
+    pub async fn start(
         cfg: GuiConfig,
         dir: PathBuf,
         secret: Option<String>,
         content_changed: watch::Sender<String>,
     ) -> anyhow::Result<Self> {
-        let bind_ip: &str = if cfg.shareOverLan { "0.0.0.0" } else { "127.0.0.1" };
-        let addr: SocketAddr = format!("{bind_ip}:{}", cfg.pacPort).parse()?;
-        let std_listener = std::net::TcpListener::bind(addr)?;
-        std_listener.set_nonblocking(true)?;
-        let listener = TcpListener::from_std(std_listener)?;
+        let addrs = listen_addresses(&cfg, effective_ipv6(&cfg));
+        let mut listeners = Vec::with_capacity(addrs.len());
+        for ip in addrs {
+            let addr = SocketAddr::new(ip, cfg.pacPort);
+            listeners.push(bind_pac_listener(addr).await.map_err(|e| {
+                anyhow::anyhow!("failed to bind PAC listener on {addr}: {e}")
+            })?);
+        }
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
 
         let state = Arc::new(PacServiceState {
@@ -203,7 +213,7 @@ impl PacServer {
         });
 
         let task = tokio::spawn(serve_loop(
-            listener,
+            listeners,
             state,
             dir,
             content_changed,
@@ -240,18 +250,43 @@ fn replace_user_rules(pac_content: &str, userrules: &[String]) -> Option<String>
     ))
 }
 
+/// 绑定一个 PAC 监听。通配 v6（共享模式的 `[::]`）走引擎 crate 的双栈绑定
+/// （`IPV6_V6ONLY = false`，与本地代理同一套实现，tokio 自身不暴露该选项）；
+/// 其余地址用标准监听。
+async fn bind_pac_listener(addr: SocketAddr) -> std::io::Result<TcpListener> {
+    match addr {
+        SocketAddr::V6(v6) if v6.ip().is_unspecified() => {
+            let listener = shadowsocks::net::TcpListener::bind_with_opts(
+                &addr,
+                shadowsocks::net::AcceptOpts::default(),
+            )
+            .await?;
+            Ok(listener.into_inner())
+        }
+        _ => TcpListener::bind(addr).await,
+    }
+}
+
+/// 在全部监听上等待新连接（任一监听就绪即返回，等价于对它们做竞争 select）。
+async fn accept_from_any(listeners: &[TcpListener]) -> std::io::Result<(TcpStream, SocketAddr)> {
+    // accept() 的 future 不是 Unpin，装进 Pin<Box<_>> 供 select_all 使用
+    let accepts = listeners.iter().map(|l| Box::pin(l.accept()));
+    let (accepted, _, _) = futures::future::select_all(accepts).await;
+    accepted
+}
+
 async fn serve_loop(
-    listener: TcpListener,
+    listeners: Vec<TcpListener>,
     state: Arc<PacServiceState>,
     dir: PathBuf,
     content_changed: watch::Sender<String>,
     mut shutdown: watch::Receiver<bool>,
 ) {
-    let addr = listener
-        .local_addr()
-        .map(|a| a.to_string())
-        .unwrap_or_default();
-    tracing::info!("PAC server listening on {addr}");
+    let addrs: Vec<String> = listeners
+        .iter()
+        .map(|l| l.local_addr().map(|a| a.to_string()).unwrap_or_default())
+        .collect();
+    tracing::info!("PAC server listening on {}", addrs.join(", "));
 
     // pac.txt / user-rule.txt 轮询（对应 PACDaemon 的 FileSystemWatcher；轮询避免
     // 额外依赖，2s 粒度对该场景足够）
@@ -291,7 +326,7 @@ async fn serve_loop(
                     let _ = content_changed.send(new_content);
                 }
             }
-            accepted = listener.accept() => {
+            accepted = accept_from_any(&listeners) => {
                 match accepted {
                     Ok((stream, _peer)) => {
                         let state = Arc::clone(&state);
@@ -360,7 +395,7 @@ async fn handle_connection(mut stream: TcpStream, state: Arc<PacServiceState>) {
     // Host 头必须等于套接字的本地端点（对应 C# 的 hostMatch，防 DNS rebinding）
     let local_endpoint = stream
         .local_addr()
-        .map(|a| a.to_string())
+        .map(|a| canonical_local(a).to_string())
         .unwrap_or_default();
     if !lines.any(|line| {
         match line.split_once(':') {
@@ -384,7 +419,10 @@ async fn handle_connection(mut stream: TcpStream, state: Arc<PacServiceState>) {
     // __PROXY__ 指向本机 SOCKS/HTTP 端口；使用连接的本地地址，
     // 使 LAN 客户端拿到可达的代理地址（与 C# SendResponse 一致）
     let fallback_ip: IpAddr = IpAddr::V4(Ipv4Addr::LOCALHOST);
-    let local_ip = stream.local_addr().map(|a| a.ip()).unwrap_or(fallback_ip);
+    let local_ip = stream
+        .local_addr()
+        .map(|a| canonical_local(a).ip())
+        .unwrap_or(fallback_ip);
     let proxy_host = if local_ip.is_ipv6() {
         format!("[{local_ip}]")
     } else {
@@ -401,6 +439,18 @@ async fn handle_connection(mut stream: TcpStream, state: Arc<PacServiceState>) {
     let response = head + &body;
     let _ = stream.write_all(response.as_bytes()).await;
     let _ = stream.shutdown().await;
+}
+
+/// 双栈监听（`[::]`）上来自 IPv4 客户端的连接，本机地址呈 IPv4 映射形式（`[::ffff:a.b.c.d]:port`）。
+/// 还原为标准 IPv4 地址，以匹配浏览器的 `Host` 头并生成合法的 `__PROXY__`。
+fn canonical_local(addr: SocketAddr) -> SocketAddr {
+    match addr {
+        SocketAddr::V6(v6) => match v6.ip().to_ipv4_mapped() {
+            Some(v4) => SocketAddr::new(IpAddr::V4(v4), v6.port()),
+            None => addr,
+        },
+        SocketAddr::V4(_) => addr,
+    }
 }
 
 async fn write_response(
@@ -421,6 +471,7 @@ async fn write_response(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ssengine::system_ipv6_available;
 
     #[test]
     fn url_token_encode_matches_csharp() {
@@ -440,6 +491,15 @@ mod tests {
     }
 
     #[test]
+    fn canonical_local_unmaps_ipv4_mapped_v6() {
+        let mapped: SocketAddr = "[::ffff:127.0.0.1]:8090".parse().unwrap();
+        let v4: SocketAddr = "127.0.0.1:8090".parse().unwrap();
+        let v6: SocketAddr = "[::1]:8090".parse().unwrap();
+        assert_eq!(canonical_local(mapped), v4);
+        assert_eq!((canonical_local(v6), canonical_local(v4)), (v6, v4));
+    }
+
+    #[test]
     fn pac_url_formats() {
         let mut cfg = GuiConfig {
             pacPort: 8090,
@@ -454,7 +514,13 @@ mod tests {
 
         cfg.isIPv6Enabled = true;
         let url_v6 = pac_url(&cfg, "content", None);
-        assert!(url_v6.starts_with("http://[::1]:8090/pac?hash="), "{url_v6}");
+        // IPv6 开启且系统有可用 IPv6 → [::1]；系统没有可用 IPv6 → 回退 127.0.0.1
+        let want = if system_ipv6_available() {
+            "http://[::1]:8090/pac?hash="
+        } else {
+            "http://127.0.0.1:8090/pac?hash="
+        };
+        assert!(url_v6.starts_with(want), "{url_v6}");
     }
 
     #[test]
@@ -537,7 +603,9 @@ mod tests {
         };
 
         let (tx, _rx) = watch::channel(String::new());
-        let mut server = PacServer::start(cfg, dir.path().to_path_buf(), Some("s3cret".into()), tx).unwrap();
+        let mut server = PacServer::start(cfg, dir.path().to_path_buf(), Some("s3cret".into()), tx)
+            .await
+            .unwrap();
         let addr: SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
         let host = addr.to_string();
 
@@ -563,9 +631,64 @@ mod tests {
             secureLocalPac: false,
             ..Default::default()
         };
-        let mut server2 = PacServer::start(cfg2, dir.path().to_path_buf(), None, tx2).unwrap();
+        let mut server2 = PacServer::start(cfg2, dir.path().to_path_buf(), None, tx2)
+            .await
+            .unwrap();
         let open = get_pac(addr, &host, "/pac").await;
         assert!(open.starts_with("HTTP/1.1 200 OK"), "{open}");
         server2.stop().await;
+    }
+
+    /// V4：IPv6 开启且系统有可用 IPv6 时，按 `pac_url()` 的地址经 `[::1]` 能取到
+    /// PAC 内容；PAC URL 的主机必须落在实际监听里（不变量 I2）。
+    #[tokio::test]
+    async fn pac_server_serves_on_ipv6_loopback_when_enabled() {
+        if !system_ipv6_available() {
+            println!("SKIP: no usable IPv6 on this system");
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        touch_pac_files(dir.path()).unwrap();
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let cfg = GuiConfig {
+            pacPort: port,
+            localPort: 1080,
+            isIPv6Enabled: true,
+            // 无 secret 场景：关掉"安全本地 PAC"，否则服务端会按 C# 语义静默关连接
+            secureLocalPac: false,
+            ..Default::default()
+        };
+
+        let content = pac_content(dir.path());
+        let url = pac_url(&cfg, &content, None);
+
+        let (tx, _rx) = watch::channel(String::new());
+        let mut server =
+            PacServer::start(cfg, dir.path().to_path_buf(), None, tx).await.unwrap();
+
+        let requested: SocketAddr = url
+            .trim_start_matches("http://")
+            .split('/')
+            .next()
+            .unwrap()
+            .parse()
+            .unwrap();
+        let expected: SocketAddr = format!("[::1]:{port}").parse().unwrap();
+        assert_eq!(requested, expected, "pac_url host must be [::1] when ipv6 on");
+
+        let body = get_pac(
+            requested,
+            &requested.to_string(),
+            &format!("/pac?hash={}", content_hash(&content)),
+        )
+        .await;
+        assert!(body.starts_with("HTTP/1.1 200 OK"), "{body}");
+        assert!(body.contains("FindProxyForURL"), "{body}");
+
+        server.stop().await;
     }
 }

@@ -697,7 +697,9 @@ impl CoreController {
             self.dir.clone(),
             Some(self.pac_secret.clone()),
             pac_tx,
-        ) {
+        )
+        .await
+        {
             Ok(server) => {
                 self.pac = Some(server);
                 self.pac_file_changed = pac_rx;
