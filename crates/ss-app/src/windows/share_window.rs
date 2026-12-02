@@ -1,0 +1,248 @@
+//! "服务器分享"窗口（对应 C# `Views/ServerSharingView.xaml`）。
+//!
+//! 左侧展示当前选中服务器的二维码，右侧列出全部服务器并支持点击切换，
+//! 底部展示对应 `ss://` 链接并提供一键复制。
+
+use std::sync::Arc;
+
+use gpui_kit::component::button::{Button, ButtonVariants};
+use gpui_kit::component::label::Label;
+use gpui_kit::component::notification::Notification;
+use gpui_kit::component::scroll::ScrollableElement;
+use gpui_kit::component::{ActiveTheme, Disableable, TitleBar, WindowExt, h_flex, v_flex};
+use gpui_kit::prelude::*;
+use gpui_kit::*;
+use rust_i18n::t;
+
+use ss_core::controller::AppHandle;
+
+use crate::bridge::AppModel;
+use crate::i18n::server_label;
+
+const QR_DISPLAY_SIZE: f32 = 260.;
+
+pub struct ShareWindow {
+    app: AppHandle,
+    selected_index: usize,
+    pub(crate) cached_url: String,
+    pub(crate) cached_qr: Option<Arc<RenderImage>>,
+    list_scroll: ScrollHandle,
+    _model_subscription: Subscription,
+}
+
+impl ShareWindow {
+    pub fn new(
+        app: AppHandle,
+        model: Entity<AppModel>,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let cfg = app.snapshot();
+        let selected_index = usize::try_from(cfg.index)
+            .ok()
+            .filter(|&i| i < cfg.configs.len())
+            .unwrap_or(0);
+
+        let subscription = cx.observe(&model, |this, _, cx| {
+            this.sync_qr();
+            cx.notify();
+        });
+
+        let mut window = Self {
+            app,
+            selected_index,
+            cached_url: String::new(),
+            cached_qr: None,
+            list_scroll: ScrollHandle::new(),
+            _model_subscription: subscription,
+        };
+        window.sync_qr();
+        window
+    }
+
+    fn sync_qr(&mut self) {
+        let cfg = self.app.snapshot();
+        let url = if cfg.configs.is_empty() {
+            self.selected_index = 0;
+            String::new()
+        } else {
+            if self.selected_index >= cfg.configs.len() {
+                self.selected_index = 0;
+            }
+            let server = &cfg.configs[self.selected_index];
+            if server.is_unconfigured() {
+                String::new()
+            } else {
+                server.get_url(cfg.generateLegacyUrl)
+            }
+        };
+
+        if url == self.cached_url {
+            return;
+        }
+        self.cached_url = url;
+        self.cached_qr = if self.cached_url.is_empty() {
+            None
+        } else {
+            encode_render_image(&self.cached_url)
+        };
+    }
+
+    fn select_server(&mut self, index: usize, cx: &mut Context<Self>) {
+        self.selected_index = index;
+        self.sync_qr();
+        cx.notify();
+    }
+
+    fn copy_url(&self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.cached_url.is_empty() {
+            return;
+        }
+        cx.write_to_clipboard(ClipboardItem::new_string(self.cached_url.clone()));
+        window.push_notification(Notification::info(t!("share.copied").to_string()), cx);
+    }
+}
+
+fn encode_render_image(url: &str) -> Option<Arc<RenderImage>> {
+    let bmp = match ss_core::qrcode::encode_qr_bitmap(url, QR_DISPLAY_SIZE as u32) {
+        Ok(bmp) => bmp,
+        Err(e) => {
+            tracing::warn!("failed to encode QR bitmap: {e}");
+            return None;
+        }
+    };
+    let rgba = image::RgbaImage::from_raw(bmp.width, bmp.height, bmp.pixels)?;
+    Some(Arc::new(RenderImage::new(vec![image::Frame::new(rgba)])))
+}
+
+impl Render for ShareWindow {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme().clone();
+        let cfg = self.app.snapshot();
+        let qr = self.cached_qr.clone();
+        let cached_url = self.cached_url.clone();
+        let url_empty = cached_url.is_empty();
+
+        let qr_panel = div()
+            .id("share-qr-panel")
+            .test_support()
+            .flex_1()
+            .h_full()
+            .flex()
+            .items_center()
+            .justify_center()
+            .p_3()
+            .rounded(theme.radius)
+            .border_1()
+            .border_color(theme.border)
+            .bg(white())
+            .child(match qr {
+                Some(image) => img(image).size(px(QR_DISPLAY_SIZE)).into_any_element(),
+                None => div()
+                    .text_sm()
+                    .text_color(rgb(0x555555))
+                    .child(t!("share.no_server"))
+                    .into_any_element(),
+            });
+
+        let server_list = div()
+            .id("share-server-list")
+            .flex_1()
+            .h_full()
+            .min_h_0()
+            .p_2()
+            .rounded(theme.radius)
+            .border_1()
+            .border_color(theme.border)
+            .track_scroll(&self.list_scroll)
+            .overflow_y_scrollbar()
+            .child(v_flex().gap_1().children(
+                cfg.configs.iter().enumerate().map(|(idx, server)| {
+                    let selected = idx == self.selected_index;
+                    div()
+                        .id(("share-server", idx))
+                        .test_support()
+                        .px_2()
+                        .py_1()
+                        .rounded(px(4.))
+                        .cursor_pointer()
+                        .bg(if selected {
+                            theme.list_active
+                        } else {
+                            transparent_black()
+                        })
+                        .hover(|style| style.bg(theme.list_hover))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.select_server(idx, cx);
+                        }))
+                        .child(
+                            Label::new(server_label(server))
+                                .id(("share-server-label", idx))
+                                .text_color(if selected {
+                                    theme.list_highlight_foreground
+                                } else {
+                                    theme.foreground
+                                }),
+                        )
+                }),
+            ));
+
+        v_flex()
+            .size_full()
+            .child(
+                TitleBar::new().child(
+                    div()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child(t!("share.title")),
+                ),
+            )
+            .child(
+                h_flex()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .p_4()
+                    .gap_4()
+                    .child(qr_panel)
+                    .child(server_list),
+            )
+            .child(
+                h_flex()
+                    .w_full()
+                    .items_center()
+                    .gap_3()
+                    .px_4()
+                    .py_3()
+                    .border_t_1()
+                    .border_color(theme.border)
+                    .child(
+                        div()
+                            .id("share-url-text")
+                            .test_support()
+                            .flex_1()
+                            .min_w_0()
+                            .px_2()
+                            .py_1()
+                            .rounded(theme.radius)
+                            .border_1()
+                            .border_color(theme.input)
+                            .bg(theme.background)
+                            .text_sm()
+                            .text_color(theme.foreground)
+                            .overflow_hidden()
+                            .text_ellipsis()
+                            .whitespace_nowrap()
+                            .child(cached_url),
+                    )
+                    .child(
+                        Button::new("share-copy-btn")
+                            .label(t!("share.copy").to_string())
+                            .primary()
+                            .disabled(url_empty)
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.copy_url(window, cx);
+                            })),
+                    ),
+            )
+    }
+}

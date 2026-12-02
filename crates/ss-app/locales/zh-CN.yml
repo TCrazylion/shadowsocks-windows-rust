@@ -10,6 +10,8 @@ tray.pac: PAC 模式
 tray.global: 全局模式
 tray.servers: 服务器
 tray.edit_servers: 编辑服务器...
+tray.share_servers: 分享服务器配置...
+tray.scan_qrcode: 扫描屏幕上的二维码...
 tray.import_clipboard: 从剪贴板导入URL...
 tray.pac_menu: PAC
 tray.forward_proxy: 正向代理设置...
@@ -92,6 +94,17 @@ dialog.no_pac_url: 当前未使用 PAC 模式，没有可复制的 PAC URL
 dialog.pac_url_title: 编辑在线 PAC 网址
 dialog.pac_url_hint: 请输入 PAC 网址（http:// 或 https://）
 dialog.pac_url_invalid: 不是合法的 http(s) 地址
+dialog.qr_scan_title: 扫描二维码
+dialog.qr_not_found: 未发现二维码，尝试把它放大或移动到靠近屏幕中间的位置
+dialog.qr_invalid: "无效二维码内容: %{content}"
+dialog.qr_open_url_title: 打开链接
+dialog.qr_open_url_confirm: "要在浏览器中打开二维码中的链接吗？\n%{url}"
+
+# ---- 服务器分享窗口 ----
+share.title: 服务器分享
+share.copy: 复制
+share.copied: 链接已复制到剪贴板
+share.no_server: 暂无可分享的已配置服务器
 
 # ---- 在线配置（SIP008 订阅）窗口 ----
 online.title: 在线配置下发

@@ -10,6 +10,8 @@ tray.pac: PAC
 tray.global: Global
 tray.servers: Servers
 tray.edit_servers: Edit Servers...
+tray.share_servers: Share Server Config...
+tray.scan_qrcode: Scan QRCode from Screen...
 tray.import_clipboard: Import URL from Clipboard...
 tray.pac_menu: PAC
 tray.forward_proxy: Forward Proxy...
@@ -92,6 +94,17 @@ dialog.no_pac_url: Not in PAC mode; there is no PAC URL to copy
 dialog.pac_url_title: Edit Online PAC URL
 dialog.pac_url_hint: Please input the PAC URL (http:// or https://)
 dialog.pac_url_invalid: Not a valid http(s) URL
+dialog.qr_scan_title: Scan QRCode
+dialog.qr_not_found: No QRCode found. Try to zoom in or move it to the center of the screen.
+dialog.qr_invalid: "Invalid QR Code content: %{content}"
+dialog.qr_open_url_title: Open Link
+dialog.qr_open_url_confirm: "Open URL from QR code in browser?\n%{url}"
+
+# ---- 服务器分享窗口 ----
+share.title: Server Sharing
+share.copy: Copy
+share.copied: Link copied to clipboard
+share.no_server: No configured server to share
 
 # ---- 在线配置（SIP008 订阅）窗口 ----
 online.title: Online Configuration Delivery

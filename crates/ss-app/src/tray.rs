@@ -64,6 +64,8 @@ const ID_PROXY_DISABLE: &str = "proxy_disable";
 const ID_PROXY_PAC: &str = "proxy_pac";
 const ID_PROXY_GLOBAL: &str = "proxy_global";
 const ID_EDIT_SERVERS: &str = "edit_servers";
+const ID_SHARE_SERVERS: &str = "share_servers";
+const ID_SCAN_QRCODE: &str = "scan_qrcode";
 const ID_IMPORT_CLIPBOARD: &str = "import_clipboard";
 const ID_MORE_SERVERS: &str = "more_servers";
 const ID_PAC_LOCAL: &str = "pac_local";
@@ -487,6 +489,8 @@ struct TrayState {
     edit_user_rule: MenuItem,
     /// 服务器子菜单里不随配置变化的条目（重建子菜单时一并装回）
     edit_servers: MenuItem,
+    share_servers: MenuItem,
+    scan_qrcode: MenuItem,
     import_clipboard: MenuItem,
     icons: Icons,
     traffic: TrafficTracker,
@@ -556,10 +560,12 @@ fn run_tray(app: AppHandle) {
     let proxy_menu = Submenu::with_id("proxy", t!("tray.system_proxy"), true);
     let _ = proxy_menu.append_items(&[&proxy_disable, &proxy_pac, &proxy_global]);
 
-    // ---- 服务器（一层：服务器条目 / 编辑服务器 / 从剪贴板导入）----
+    // ---- 服务器（一层：服务器条目 / 编辑服务器 / 分享 / 扫屏 / 从剪贴板导入）----
     let servers = Submenu::with_id("servers", t!("tray.servers"), true);
     let servers_top = servers.clone();
     let edit_servers = MenuItem::with_id(ID_EDIT_SERVERS, t!("tray.edit_servers"), true, None);
+    let share_servers = MenuItem::with_id(ID_SHARE_SERVERS, t!("tray.share_servers"), true, None);
+    let scan_qrcode = MenuItem::with_id(ID_SCAN_QRCODE, t!("tray.scan_qrcode"), true, None);
     let import_clipboard =
         MenuItem::with_id(ID_IMPORT_CLIPBOARD, t!("tray.import_clipboard"), true, None);
 
@@ -680,6 +686,8 @@ fn run_tray(app: AppHandle) {
         edit_pac_file,
         edit_user_rule,
         edit_servers,
+        share_servers,
+        scan_qrcode,
         import_clipboard,
         icons,
         traffic: TrafficTracker::default(),
@@ -751,10 +759,12 @@ fn rebuild_servers_menu(tray: &TrayState, cfg: &GuiConfig) {
             None,
         ));
     }
-    // 固定条目：编辑服务器 / 从剪贴板导入
+    // 固定条目：编辑服务器 / 分享 / 扫屏 / 从剪贴板导入
     let _ = menu.append(&PredefinedMenuItem::separator());
     let _ = menu.append(&tray.edit_servers);
     let _ = menu.append(&PredefinedMenuItem::separator());
+    let _ = menu.append(&tray.share_servers);
+    let _ = menu.append(&tray.scan_qrcode);
     let _ = menu.append(&tray.import_clipboard);
 }
 
@@ -839,6 +849,8 @@ fn handle_menu_event(state: &SharedTray, id: &str) {
         ID_EDIT_SERVERS | ID_MORE_SERVERS => {
             crate::bridge::send(UiCommand::OpenConfigWindow);
         }
+        ID_SHARE_SERVERS => crate::bridge::send(UiCommand::OpenShareWindow),
+        ID_SCAN_QRCODE => crate::bridge::send(UiCommand::ScanQrCodeFromScreen),
         ID_IMPORT_CLIPBOARD => crate::bridge::send(UiCommand::ImportFromClipboard),
         // 对应 LocalPACItem_Click / OnlinePACItem_Click：切到在线 PAC 时地址为空就先弹输入框
         ID_PAC_LOCAL => {

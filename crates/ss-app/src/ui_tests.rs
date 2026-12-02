@@ -26,6 +26,7 @@ use crate::hotkey::{ApplyReport, HotkeyApplyFn, SlotApplyResult};
 use crate::windows::{
     config_window::ConfigWindow, forward_proxy_window::ForwardProxyWindow,
     hotkey_window::HotkeyWindow, log_window::LogWindow, online_config_window::OnlineConfigWindow,
+    share_window::ShareWindow,
 };
 
 /// 让本文件里的 UI 测试串行执行。
@@ -981,5 +982,163 @@ fn hotkey_window_renders_in_both_languages(cx: &mut TestAppContext) {
         .unwrap();
     }
     rust_i18n::set_locale("en");
+}
+
+#[gpui_kit::test]
+fn share_window_switches_servers_copies_url_and_renders_both_locales(cx: &mut TestAppContext) {
+    use ss_core::config::Server;
+
+    let _serial = serial();
+    let dir = tempfile::tempdir().unwrap();
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    let s1 = Server {
+        server: "127.0.0.1".into(),
+        server_port: 8388,
+        password: "pass1".into(),
+        method: "aes-256-gcm".into(),
+        remarks: "node-1".into(),
+        ..Default::default()
+    };
+    let s2 = Server {
+        server: "127.0.0.2".into(),
+        server_port: 8389,
+        password: "pass2".into(),
+        method: "chacha20-ietf-poly1305".into(),
+        remarks: "node-2".into(),
+        ..Default::default()
+    };
+    let expected_url_1 = s1.get_url(false);
+    let expected_url_2 = s2.get_url(false);
+    let cfg = GuiConfig {
+        firstRun: false,
+        localPort: free_port(),
+        pacPort: free_port(),
+        index: 0,
+        configs: vec![s1, s2],
+        ..Default::default()
+    };
+    let buffer = ss_core::logging::init(dir.path(), false);
+    let (app, _startup_error) =
+        runtime.block_on(CoreController::start(dir.path().to_path_buf(), cfg, buffer));
+    cx.update(gpui_kit::init);
+
+    let (handle, view) = cx.update(|cx| {
+        let model = cx.new(|cx| AppModel::new(app.clone(), cx));
+        gpui_kit::open_window(
+            crate::bridge::share_window_options(),
+            cx,
+            |window, cx| cx.new(|cx| ShareWindow::new(app.clone(), model, window, cx)),
+        )
+        .expect("open share window")
+    });
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(view.read(cx).cached_url, expected_url_1);
+        assert!(view.read(cx).cached_qr.is_some());
+        window.click(("share-server", 1usize), cx);
+    })
+    .unwrap();
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(view.read(cx).cached_url, expected_url_2);
+        assert!(view.read(cx).cached_qr.is_some());
+        window.click("share-copy-btn", cx);
+    })
+    .unwrap();
+
+    for locale in ["en", "zh-CN"] {
+        rust_i18n::set_locale(locale);
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            let expected = rust_i18n::t!("share.copy", locale = locale).to_string();
+            assert_eq!(
+                window.find("share-copy-btn").label(),
+                Some(expected.as_str()),
+                "share window must render in {locale}"
+            );
+        })
+        .unwrap();
+    }
+    rust_i18n::set_locale("en");
+}
+
+#[gpui_kit::test]
+fn scanned_qr_result_handles_http_ss_invalid_and_none(cx: &mut TestAppContext) {
+    let _serial = serial();
+    let dir = tempfile::tempdir().unwrap();
+    let (_runtime, app) = start_controller(dir.path());
+    cx.update(gpui_kit::init);
+    let (handle, _view) = open_config_window(cx, &app);
+
+    // 1. None → 弹未找到提示框
+    cx.update_window(handle, |_, window, cx| {
+        crate::bridge::handle_scanned_qr_result_in_window(window, cx, app.clone(), None);
+    })
+    .unwrap();
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("dialog").is_some(), "None must open dialog");
+        window.within("dialog").click("ok", cx);
+    })
+    .unwrap();
+    cx.update_window(handle, |_, window, cx| window.render_frame(cx))
+        .unwrap();
+
+    // 2. HttpUrl → 弹确认框，点取消关闭且不拉起浏览器
+    cx.update_window(handle, |_, window, cx| {
+        crate::bridge::handle_scanned_qr_result_in_window(
+            window,
+            cx,
+            app.clone(),
+            Some("https://example.com/qr".to_string()),
+        );
+    })
+    .unwrap();
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("dialog").is_some(), "HttpUrl must open confirm dialog");
+        window.within("dialog").click("cancel", cx);
+    })
+    .unwrap();
+    cx.update_window(handle, |_, window, cx| window.render_frame(cx))
+        .unwrap();
+
+    // 3. Invalid → 弹无效提示框
+    cx.update_window(handle, |_, window, cx| {
+        crate::bridge::handle_scanned_qr_result_in_window(
+            window,
+            cx,
+            app.clone(),
+            Some("invalid-qr-payload".to_string()),
+        );
+    })
+    .unwrap();
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("dialog").is_some(), "Invalid must open error dialog");
+        window.within("dialog").click("ok", cx);
+    })
+    .unwrap();
+    cx.update_window(handle, |_, window, cx| window.render_frame(cx))
+        .unwrap();
+
+    // 4. ShadowsocksUrl → 免确认直接导入并增加服务器数量
+    let before = app.snapshot().configs.len();
+    let ss_url = "ss://YWVzLTI1Ni1nY206cGFzcw@127.0.0.1:8388#qr-imported".to_string();
+    cx.update_window(handle, |_, window, cx| {
+        crate::bridge::handle_scanned_qr_result_in_window(window, cx, app.clone(), Some(ss_url));
+    })
+    .unwrap();
+    wait_until(|| app.snapshot().configs.len() == before + 1);
+    assert_eq!(
+        app.snapshot().configs.last().unwrap().remarks,
+        "qr-imported"
+    );
 }
 

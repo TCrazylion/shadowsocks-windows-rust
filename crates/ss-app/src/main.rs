@@ -17,6 +17,7 @@ mod bridge;
 mod cli;
 mod hotkey;
 mod i18n;
+mod screen_capture;
 mod tray;
 mod windows;
 
