@@ -57,26 +57,6 @@ pub fn encode_qr_bitmap(text: &str, target_min_size: u32) -> anyhow::Result<QrBi
     })
 }
 
-pub fn decode_qr_from_luma(luma: &[u8], width: u32, height: u32) -> Option<String> {
-    if width == 0 || height == 0 {
-        return None;
-    }
-    let w = width as usize;
-    let h = height as usize;
-    if luma.len() < w.saturating_mul(h) {
-        return None;
-    }
-    let mut img = rqrr::PreparedImage::prepare_from_greyscale(w, h, |x, y| luma[y * w + x]);
-    for grid in img.detect_grids() {
-        if let Ok((_, content)) = grid.decode() {
-            if !content.is_empty() {
-                return Some(content);
-            }
-        }
-    }
-    None
-}
-
 pub fn decode_qr_from_luma_cropped(luma: &[u8], width: u32, height: u32) -> Option<String> {
     if width == 0 || height == 0 {
         return None;

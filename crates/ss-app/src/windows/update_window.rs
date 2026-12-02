@@ -33,11 +33,6 @@ impl UpdateWindow {
     }
 
     #[allow(dead_code)]
-    pub fn release(&self) -> &Release {
-        &self.release
-    }
-
-    #[allow(dead_code)]
     pub fn is_downloading(&self) -> bool {
         self.downloading
     }

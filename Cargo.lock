@@ -7841,15 +7841,12 @@ dependencies = [
 name = "ss-app"
 version = "0.3.0"
 dependencies = [
- "anyhow",
  "chrono",
- "futures",
  "gpui-kit",
  "image",
  "raw-window-handle",
  "rust-i18n",
  "rust-i18n-support",
- "serde",
  "serde_json",
  "ss-core",
  "tempfile",

@@ -120,32 +120,6 @@ pub fn content_hash(content: &str) -> String {
     url_token_encode(&hasher.finalize())
 }
 
-/// 在线 PAC 地址不合法的原因。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PacUrlError {
-    Empty,
-    /// 不是 http / https 地址，或没有主机名
-    NotHttpUrl,
-}
-
-/// 校验用户填写的在线 PAC 地址（对应 C# `UpdateOnlinePACURLItem_Click` 前的
-/// `Uri.TryCreate` + scheme 检查），返回去掉首尾空白后的地址。
-pub fn validate_pac_url(input: &str) -> Result<String, PacUrlError> {
-    let trimmed = input.trim();
-    if trimmed.is_empty() {
-        return Err(PacUrlError::Empty);
-    }
-    let ok = url::Url::parse(trimmed)
-        .ok()
-        .filter(|url| matches!(url.scheme(), "http" | "https"))
-        .is_some_and(|url| url.host_str().is_some_and(|h| !h.is_empty()));
-    if ok {
-        Ok(trimmed.to_string())
-    } else {
-        Err(PacUrlError::NotHttpUrl)
-    }
-}
-
 /// 对应 `PACServer::UpdatePACURL`。主机与 PAC 服务的实际监听一致：
 /// 只有"IPv6 开启且系统有可用 IPv6"时输出 `[::1]`（共享模式下 PAC 服务监听
 /// 双栈 `[::]`，`[::1]` 同样可达），否则输出 `127.0.0.1`。
@@ -544,17 +518,6 @@ mod tests {
             "http://127.0.0.1:8090/pac?hash="
         };
         assert!(url_v6.starts_with(want), "{url_v6}");
-    }
-
-    #[test]
-    fn online_pac_url_must_be_http_with_a_host() {
-        assert_eq!(validate_pac_url(" https://example.com/pac?x=1 "), Ok("https://example.com/pac?x=1".into()));
-        assert_eq!(validate_pac_url("http://127.0.0.1:8090/pac"), Ok("http://127.0.0.1:8090/pac".into()));
-        assert_eq!(validate_pac_url("   "), Err(PacUrlError::Empty));
-        assert_eq!(validate_pac_url(""), Err(PacUrlError::Empty));
-        for bad in ["ftp://example.com/pac", "example.com/pac", "/pac", "http://", "ss://x@h:1", "http://[::1"] {
-            assert_eq!(validate_pac_url(bad), Err(PacUrlError::NotHttpUrl), "{bad}");
-        }
     }
 
     #[test]

@@ -21,7 +21,7 @@ use ss_core::config::{GuiConfig, HotkeyConfig, Server};
 use ss_core::controller::{AppHandle, Command, CoreController};
 use ss_core::hotkey::{HotkeySlotStatus, validate_hotkey_config};
 
-use crate::bridge::AppModel;
+use crate::bridge::{AppModel, WindowKind};
 use crate::hotkey::{ApplyReport, HotkeyApplyFn, SlotApplyResult};
 use crate::windows::{
     config_window::ConfigWindow, forward_proxy_window::ForwardProxyWindow,
@@ -521,13 +521,13 @@ fn first_run_opens_the_config_window_without_an_error_dialog(cx: &mut TestAppCon
     let (_runtime, app) = start_controller(dir.path());
     cx.update(|cx| crate::bridge::init(cx, app.clone(), None, None));
 
-    let log_window = cx.update(|cx| crate::bridge::model().read(cx).log_window);
+    let log_window = cx.update(|cx| crate::bridge::model().read(cx).handle(WindowKind::Log));
     assert!(log_window.is_none(), "the log window must not open on its own");
 
     let handle = cx.update(|cx| {
         crate::bridge::model()
             .read(cx)
-            .config_window
+            .handle(WindowKind::Config)
             .expect("the config window opens when no server is configured")
     });
     cx.update_window(handle, |_, window, cx| {
@@ -1545,5 +1545,30 @@ fn update_window_skip_persists_tag_and_download_guards_zip_asset(cx: &mut TestAp
         assert!(!v_no_zip.read(cx).is_downloading());
     })
     .unwrap();
+}
+
+/// 窗口关闭后 AppModel 自动清掉句柄，避免后续再次打开时命中失效句柄。
+#[gpui_kit::test]
+fn closing_config_window_clears_handle_in_app_model(cx: &mut TestAppContext) {
+    let _serial = serial();
+    let dir = tempfile::tempdir().unwrap();
+    let (_runtime, app) = start_controller(dir.path());
+    cx.update(gpui_kit::init);
+
+    // 句柄登记在哪个 AppModel 上，窗口关闭时就由它清掉；窗口本身用现成的辅助函数打开
+    let (handle, _view) = open_config_window(cx, &app);
+    let model = cx.update(|cx| cx.new(|cx| AppModel::new(app.clone(), cx)));
+    model.update(cx, |m, _| m.set_handle(WindowKind::Config, Some(handle)));
+    assert!(cx.update(|cx| model.read(cx).handle(WindowKind::Config)).is_some());
+
+    cx.update_window(handle, |_, window, _| window.remove_window())
+        .unwrap();
+    cx.run_until_parked();
+
+    assert!(
+        cx.update(|cx| model.read(cx).handle(WindowKind::Config))
+            .is_none(),
+        "closing the window must clear its handle in AppModel"
+    );
 }
 

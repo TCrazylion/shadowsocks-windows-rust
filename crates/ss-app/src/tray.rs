@@ -883,13 +883,7 @@ fn rebuild_servers_menu(tray: &mut TrayState, cfg: &GuiConfig) {
 /// 都相同取第一个；`index` 越界或都没有时返回 `None`。
 /// 纯函数：菜单打开期间配置可能已变（如订阅更新完成），据此避免按死下标选错服务器。
 fn locate_menu_server(shown: &[Server], index: usize, current: &[Server]) -> Option<usize> {
-    let target = shown.get(index)?;
-    if let Some(pos) = current.iter().position(|s| s == target) {
-        return Some(pos);
-    }
-    current.iter().position(|s| {
-        s.server == target.server && s.server_port == target.server_port && s.group == target.group
-    })
+    shown.get(index)?.locate_in(current)
 }
 
 /// 刷新菜单勾选/图标/tooltip/服务器子菜单（须在托盘线程调用）。

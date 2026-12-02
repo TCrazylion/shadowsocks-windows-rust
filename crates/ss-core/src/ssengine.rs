@@ -168,18 +168,7 @@ impl SsEngine {
         match cfg.active_strategy() {
             None => {
                 let endpoint = endpoints.into_iter().next().ok_or(EngineStartError::EmptyServer)?;
-                if endpoint.server.server.trim().is_empty() {
-                    return Err(EngineStartError::EmptyServer);
-                }
-                let mut config = empty_local_config(cfg);
-                config
-                    .server
-                    .push(ServerInstanceConfig::with_server_config(endpoint_server_config(&endpoint)?));
-                // 单服带插件时直连插件端点，不经上游（同 build_config）
-                if endpoint.plugin_endpoint.is_none() {
-                    config.outbound_proxy = forward_proxy_chain(&cfg.proxy)?;
-                }
-                Self::launch(cfg, config, None).await
+                Self::launch(cfg, single_server_config(cfg, &endpoint)?, None).await
             }
             Some(LoadStrategy::HighAvailability) => {
                 let (kept, enable_proxy) = filter_strategy_endpoints(&endpoints, cfg.proxy.useProxy);
@@ -285,10 +274,6 @@ impl SsEngine {
             std::io::ErrorKind::PermissionDenied => EngineStartError::PortReserved(cfg.localPort),
             _ => EngineStartError::Other(last_err.to_string()),
         })
-    }
-
-    pub fn is_running(&self) -> bool {
-        self.task.as_ref().is_some_and(|t| !t.is_finished())
     }
 
     /// 引擎累计流量统计句柄（供 crate 内与集成测试读取）。
@@ -454,23 +439,18 @@ pub fn listen_addresses(cfg: &GuiConfig, ipv6_available: bool) -> Vec<IpAddr> {
     }
 }
 
-/// `GuiConfig` → 引擎 `Config`（单服模式：仅当前选中的服务器）。
-pub fn build_config(
+/// 单服模式的引擎配置：仅传入的这一个端点。
+fn single_server_config(
     cfg: &GuiConfig,
-    plugin_endpoint: Option<SocketAddr>,
+    endpoint: &ServerEndpoint,
 ) -> Result<SsConfig, EngineStartError> {
-    let server = cfg.current_server_or_default();
-    if server.server.trim().is_empty() {
+    if endpoint.server.server.trim().is_empty() {
         return Err(EngineStartError::EmptyServer);
     }
-    let endpoint = ServerEndpoint {
-        server,
-        plugin_endpoint,
-    };
     let mut config = empty_local_config(cfg);
     config
         .server
-        .push(ServerInstanceConfig::with_server_config(endpoint_server_config(&endpoint)?));
+        .push(ServerInstanceConfig::with_server_config(endpoint_server_config(endpoint)?));
     // 正向代理（对应 C# TCPRelay 里 useProxy 的分支）：当前服务器带插件时直连插件端点，不经上游
     if endpoint.plugin_endpoint.is_none() {
         config.outbound_proxy = forward_proxy_chain(&cfg.proxy)?;
@@ -612,6 +592,19 @@ mod tests {
             }],
             ..Default::default()
         }
+    }
+
+    fn build_config(
+        cfg: &GuiConfig,
+        plugin_endpoint: Option<SocketAddr>,
+    ) -> Result<SsConfig, EngineStartError> {
+        single_server_config(
+            cfg,
+            &ServerEndpoint {
+                server: cfg.current_server_or_default(),
+                plugin_endpoint,
+            },
+        )
     }
 
     #[test]

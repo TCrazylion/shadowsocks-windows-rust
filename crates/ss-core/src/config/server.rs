@@ -82,6 +82,16 @@ impl Server {
         self.server.trim().is_empty()
     }
 
+    /// 在更新后的列表里找回这一台：先找完全相等的，再找「地址 + 端口 + 分组」都相同的第一个。
+    pub fn locate_in(&self, configs: &[Server]) -> Option<usize> {
+        if let Some(pos) = configs.iter().position(|s| s == self) {
+            return Some(pos);
+        }
+        configs.iter().position(|s| {
+            s.server == self.server && s.server_port == self.server_port && s.group == self.group
+        })
+    }
+
     /// 对应 `Server.Identifier()`，作为插件实例 map 的 key。
     pub fn identifier(&self) -> String {
         format!("{}:{}", self.server, self.server_port)
