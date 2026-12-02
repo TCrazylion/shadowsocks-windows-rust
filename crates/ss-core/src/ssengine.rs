@@ -13,16 +13,20 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
 
-use shadowsocks::config::{Mode, ServerAddr, ServerConfig};
+use shadowsocks::config::{Mode, ServerAddr, ServerConfig, ServerSource};
 use shadowsocks::crypto::CipherKind;
 use shadowsocks_service::config::{
     Config as SsConfig, ConfigType, LocalConfig, LocalInstanceConfig, OutboundProxy,
     OutboundProxyAuth, OutboundProxyProtocol, ProtocolType, ServerInstanceConfig,
 };
 use shadowsocks_service::local;
+use shadowsocks_service::local::loadbalancing::PingBalancer;
 use shadowsocks_service::net::FlowStat;
 
 use crate::config::{ForwardProxyConfig, ForwardProxyError, GuiConfig};
+use crate::strategy::{
+    probe_server_http, BalancerTuning, LoadStrategy, ProbeTarget, WeightedBalancer,
+};
 
 /// 引擎实际支持的加密方法列表（供 GUI 下拉框与校验使用）。
 /// 与 C# 版的差异：引擎（shadowsocks-crypto）不支持 `aes-192-gcm`
@@ -57,6 +61,77 @@ pub enum EngineStartError {
     Other(String),
 }
 
+/// 策略模式下的一个候选服务器端点：GUI 配置里的服务器 + 它的 SIP003 插件本地端点
+/// （配置了插件且插件进程已在运行时为 `Some`，引擎把流量发往该端点）。
+#[derive(Debug, Clone)]
+pub struct ServerEndpoint {
+    pub server: crate::config::Server,
+    pub plugin_endpoint: Option<SocketAddr>,
+}
+
+/// balancing 调度任务的参数。
+#[derive(Debug, Clone)]
+pub struct BalancingScheduleOptions {
+    /// 每轮探测 + 选服的周期。
+    pub interval: Duration,
+    /// 单次 HTTP 探测超时。
+    pub probe_timeout: Duration,
+    /// 探测目标（经各候选服的隧道发 HTTP GET）。
+    pub probe_target: ProbeTarget,
+    /// 权重公式旋钮。
+    pub tuning: BalancerTuning,
+}
+
+impl Default for BalancingScheduleOptions {
+    fn default() -> Self {
+        Self {
+            interval: Duration::from_secs(10),
+            probe_timeout: Duration::from_secs(3),
+            probe_target: ProbeTarget::default(),
+            tuning: BalancerTuning::default(),
+        }
+    }
+}
+
+/// P1 策略池与转发代理筛选：返回 `(保留的端点, 是否启用全局 outbound_proxy)`。
+///
+/// - 先剔除未配置的服务器；
+/// - 未开转发代理：全部保留，不设上游；
+/// - 开转发代理：全部无插件 → 全部保留并设上游；全部带插件 → 全部保留、不设上游
+///   （同单服模式：插件直连，不经转发代理）；混合 → 跳过带插件的服务器（避免绕过
+///   正向代理或把本地插件端点送进上游代理），仅保留无插件项并设上游。
+pub fn filter_strategy_endpoints(
+    endpoints: &[ServerEndpoint],
+    use_forward_proxy: bool,
+) -> (Vec<ServerEndpoint>, bool) {
+    let configured: Vec<ServerEndpoint> = endpoints
+        .iter()
+        .filter(|e| !e.server.is_unconfigured())
+        .cloned()
+        .collect();
+    if !use_forward_proxy {
+        return (configured, false);
+    }
+    let has_plugin =
+        |e: &ServerEndpoint| e.plugin_endpoint.is_some() || !e.server.plugin.trim().is_empty();
+    let any_plugin = configured.iter().any(&has_plugin);
+    let any_plain = configured.iter().any(|e| !has_plugin(e));
+    if !any_plugin {
+        (configured, true)
+    } else if !any_plain {
+        (configured, false)
+    } else {
+        tracing::warn!(
+            "forward proxy is on with mixed plugin/plain servers; {} plugin server(s) are skipped",
+            configured.iter().filter(|e| has_plugin(e)).count()
+        );
+        (
+            configured.into_iter().filter(|e| !has_plugin(e)).collect(),
+            true,
+        )
+    }
+}
+
 /// 运行中的引擎（SOCKS5/HTTP/UDP 本地服务）。
 pub struct SsEngine {
     task: Option<tokio::task::JoinHandle<()>>,
@@ -64,24 +139,115 @@ pub struct SsEngine {
     probe_addr: SocketAddr,
     /// 引擎累计流量统计句柄
     flow_stat: Arc<FlowStat>,
+    /// 引擎内置均衡器（单服与 ha 模式都有；balancing 模式下恒只有 1 台值班服务器）
+    balancer: Option<PingBalancer>,
+    /// balancing 调度任务（客户端侧探测 + `reset_servers` 热切值班）
+    scheduler_task: Option<tokio::task::JoinHandle<()>>,
 }
 
 impl SsEngine {
-    /// 构建并启动引擎。`plugin_endpoint`：当前服务器配置了 SIP003 插件时，
-    /// 插件监听的本地端点（引擎把流量发往此处，由插件转发到真实服务器）。
+    /// 构建并启动引擎（单服兼容入口；内部委托 [`Self::start_with_endpoints`]）。
+    /// `plugin_endpoint`：当前服务器配置了 SIP003 插件时，插件监听的本地端点。
     pub async fn start(
         cfg: &GuiConfig,
         plugin_endpoint: Option<SocketAddr>,
     ) -> Result<Self, EngineStartError> {
-        let config = build_config(cfg, plugin_endpoint)?;
+        let endpoint = ServerEndpoint {
+            server: cfg.current_server_or_default(),
+            plugin_endpoint,
+        };
+        Self::start_with_endpoints(cfg, vec![endpoint], BalancingScheduleOptions::default()).await
+    }
 
+    /// 统一启动入口：按 `cfg.active_strategy()` 选择单服 / `ha` / `balancing` 模式。
+    pub async fn start_with_endpoints(
+        cfg: &GuiConfig,
+        endpoints: Vec<ServerEndpoint>,
+        schedule: BalancingScheduleOptions,
+    ) -> Result<Self, EngineStartError> {
+        match cfg.active_strategy() {
+            None => {
+                let endpoint = endpoints.into_iter().next().ok_or(EngineStartError::EmptyServer)?;
+                if endpoint.server.server.trim().is_empty() {
+                    return Err(EngineStartError::EmptyServer);
+                }
+                let mut config = empty_local_config(cfg);
+                config
+                    .server
+                    .push(ServerInstanceConfig::with_server_config(endpoint_server_config(&endpoint)?));
+                // 单服带插件时直连插件端点，不经上游（同 build_config）
+                if endpoint.plugin_endpoint.is_none() {
+                    config.outbound_proxy = forward_proxy_chain(&cfg.proxy)?;
+                }
+                Self::launch(cfg, config, None).await
+            }
+            Some(LoadStrategy::HighAvailability) => {
+                let (kept, enable_proxy) = filter_strategy_endpoints(&endpoints, cfg.proxy.useProxy);
+                let mut config = empty_local_config(cfg);
+                config.outbound_proxy = outbound_chain(cfg, enable_proxy)?;
+                for ep in &kept {
+                    config
+                        .server
+                        .push(ServerInstanceConfig::with_server_config(endpoint_server_config(ep)?));
+                }
+                if config.server.is_empty() {
+                    return Err(EngineStartError::EmptyServer);
+                }
+                tracing::info!("ha strategy: handing {} server(s) to the engine balancer", kept.len());
+                Self::launch(cfg, config, None).await
+            }
+            Some(LoadStrategy::Balancing) => {
+                let (kept, enable_proxy) = filter_strategy_endpoints(&endpoints, cfg.proxy.useProxy);
+                if kept.is_empty() {
+                    return Err(EngineStartError::EmptyServer);
+                }
+                let mut candidates = Vec::with_capacity(kept.len());
+                for ep in &kept {
+                    candidates.push(endpoint_server_config(ep)?);
+                }
+
+                // 初始只放第 0 台值班：单服启动零探测阻塞；调度器随后热切
+                let mut config = empty_local_config(cfg);
+                config.outbound_proxy = outbound_chain(cfg, enable_proxy)?;
+                config
+                    .server
+                    .push(ServerInstanceConfig::with_server_config(candidates[0].clone()));
+                let mut engine = Self::launch(cfg, config, None).await?;
+
+                // 单台候选：无调度必要（引擎对单服本就不探测）
+                if candidates.len() >= 2 {
+                    let balancer = engine
+                        .balancer
+                        .clone()
+                        .expect("engine balancer present after launch");
+                    let context = balancer.context();
+                    let task = tokio::spawn(scheduler_task(
+                        balancer.clone(),
+                        context,
+                        candidates,
+                        schedule,
+                    ));
+                    engine.scheduler_task = Some(task);
+                }
+                Ok(engine)
+            }
+        }
+    }
+
+    /// 构建引擎配置并启动本地服务（端口被占时短暂重试）。
+    async fn launch(
+        cfg: &GuiConfig,
+        config: SsConfig,
+        scheduler: Option<tokio::task::JoinHandle<()>>,
+    ) -> Result<Self, EngineStartError> {
         // 端口被占时的短暂重试：覆盖上一代引擎刚释放端口的窗口
         const ATTEMPTS: usize = 10;
         let mut last_err: Option<std::io::Error> = None;
         for attempt in 0..ATTEMPTS {
             match local::Server::new(config.clone()).await {
                 Ok(server) => {
-                    let flow_stat = server.server_balancer().context().flow_stat();
+                    let balancer = server.server_balancer().clone();
+                    let flow_stat = balancer.context().flow_stat();
                     let task = tokio::spawn(async move {
                         if let Err(e) = server.run().await {
                             tracing::error!("local server terminated with error: {e}");
@@ -97,6 +263,8 @@ impl SsEngine {
                         // 监听只可能是 127.0.0.1 或 0.0.0.0，回环地址都能探到
                         probe_addr: SocketAddr::from((Ipv4Addr::LOCALHOST, cfg.localPort)),
                         flow_stat,
+                        balancer: Some(balancer),
+                        scheduler_task: scheduler,
                     });
                 }
                 Err(e) => {
@@ -133,8 +301,17 @@ impl SsEngine {
         (self.flow_stat.tx(), self.flow_stat.rx())
     }
 
+    /// 引擎内置均衡器（诊断与测试用；balancing 模式下恒只含当前值班服务器）。
+    pub fn server_balancer(&self) -> Option<&PingBalancer> {
+        self.balancer.as_ref()
+    }
+
     /// 停止引擎（幂等）。返回时监听端口已经释放，可以在同一端口上立即重启。
     pub async fn stop(&mut self) {
+        if let Some(task) = self.scheduler_task.take() {
+            task.abort();
+            let _ = task.await;
+        }
         if let Some(task) = self.task.take() {
             task.abort();
             // 外层任务结束只代表级联 abort 已发出，监听子任务可能还在被丢弃的途中
@@ -142,6 +319,69 @@ impl SsEngine {
             wait_port_released(self.probe_addr).await;
             tracing::info!("engine stopped on a released port");
         }
+    }
+}
+
+impl Drop for SsEngine {
+    fn drop(&mut self) {
+        // launch 失败路径之外一般由 stop() 显式收尾；此处兜底防调度任务泄漏
+        if let Some(task) = self.scheduler_task.take() {
+            task.abort();
+        }
+    }
+}
+
+/// balancing 客户端调度任务：每 `schedule.interval` 并发探测全部候选服，
+/// 更新 [`WeightedBalancer`] 后平滑加权轮询选出下一台值班服务器；
+/// 值班变化时 `reset_servers(vec![值班单服])` 热切（约 0.1ms、零引擎探测）。
+/// 首轮立即执行（不空等第一个周期），第 0 台一开始就挂时能立刻切走。
+async fn scheduler_task(
+    balancer: PingBalancer,
+    context: Arc<shadowsocks_service::local::context::ServiceContext>,
+    candidates: Vec<ServerConfig>,
+    schedule: BalancingScheduleOptions,
+) {
+    let mut state = WeightedBalancer::new(candidates.len(), schedule.tuning);
+    let mut duty = 0usize;
+    loop {
+        let probes = candidates.iter().map(|c| {
+            probe_server_http(
+                Arc::clone(&context),
+                c,
+                &schedule.probe_target,
+                schedule.probe_timeout,
+            )
+        });
+        let results = futures::future::join_all(probes).await;
+        for (index, rtt) in results.into_iter().enumerate() {
+            if let Some(elapsed) = rtt {
+                tracing::debug!("probe candidate {index}: {} ms", elapsed.as_millis());
+            }
+            state.record_probe(index, rtt);
+        }
+
+        match state.pick_next() {
+            Some(next) if next != duty => {
+                tracing::info!(
+                    "balancing: switching duty server {duty} -> {next} (weights {:?})",
+                    state.effective_weights()
+                );
+                // 只有热切成功才更新 duty；失败时保持旧值，下一轮 pick_next 返回 next 时自然重试
+                let instance = ServerInstanceConfig::with_server_config(candidates[next].clone());
+                if let Err(e) = balancer
+                    .reset_servers(vec![instance], &[ServerSource::Default])
+                    .await
+                {
+                    tracing::error!("balancing: failed to reset duty server: {e}");
+                } else {
+                    duty = next;
+                }
+            }
+            Some(_) => {}
+            None => break,
+        }
+
+        tokio::time::sleep(schedule.interval).await;
     }
 }
 
@@ -167,7 +407,7 @@ fn bind_desc(cfg: &GuiConfig) -> String {
     format!("{host}:{}", cfg.localPort)
 }
 
-/// `GuiConfig` → 引擎 `Config`（仅当前选中的服务器；策略/负载均衡在 M2 接入）。
+/// `GuiConfig` → 引擎 `Config`（单服模式：仅当前选中的服务器）。
 pub fn build_config(
     cfg: &GuiConfig,
     plugin_endpoint: Option<SocketAddr>,
@@ -176,10 +416,36 @@ pub fn build_config(
     if server.server.trim().is_empty() {
         return Err(EngineStartError::EmptyServer);
     }
+    let endpoint = ServerEndpoint {
+        server,
+        plugin_endpoint,
+    };
+    let mut config = empty_local_config(cfg);
+    config
+        .server
+        .push(ServerInstanceConfig::with_server_config(endpoint_server_config(&endpoint)?));
+    // 正向代理（对应 C# TCPRelay 里 useProxy 的分支）：当前服务器带插件时直连插件端点，不经上游
+    if endpoint.plugin_endpoint.is_none() {
+        config.outbound_proxy = forward_proxy_chain(&cfg.proxy)?;
+    }
+    Ok(config)
+}
 
+/// 策略模式的全局上游链：P1 判定启用转发代理时才挂（空链 = 直连）。
+fn outbound_chain(
+    cfg: &GuiConfig,
+    enable_proxy: bool,
+) -> Result<Vec<OutboundProxy>, EngineStartError> {
+    if enable_proxy {
+        Ok(forward_proxy_chain(&cfg.proxy)?)
+    } else {
+        Ok(Vec::new())
+    }
+}
+
+/// 本地 SOCKS5/HTTP/UDP 监听部分（所有模式共用）。
+fn empty_local_config(cfg: &GuiConfig) -> SsConfig {
     let mut config = SsConfig::new(ConfigType::Local);
-
-    // ---- 本地 SOCKS5/HTTP/UDP 端口 ----
     let bind_ip: IpAddr = if cfg.shareOverLan { "0.0.0.0" } else { "127.0.0.1" }
         .parse()
         .expect("static bind ip");
@@ -188,9 +454,13 @@ pub fn build_config(
     // LocalConfig 默认 TcpOnly：C# 版同时提供 UDP relay
     local.mode = Mode::TcpAndUdp;
     config.local.push(LocalInstanceConfig::with_local_config(local));
+    config
+}
 
-    // ---- 当前服务器 ----
-    let addr = match plugin_endpoint {
+/// 一个候选端点 → 引擎 `ServerConfig`（地址指向插件本地端点或真实服务器）。
+fn endpoint_server_config(endpoint: &ServerEndpoint) -> Result<ServerConfig, EngineStartError> {
+    let server = &endpoint.server;
+    let addr = match endpoint.plugin_endpoint {
         Some(ep) => ServerAddr::from(ep),
         None => ServerAddr::from((server.server.trim().to_string(), server.server_port)),
     };
@@ -203,14 +473,7 @@ pub fn build_config(
         .map_err(|e| EngineStartError::Other(format!("invalid server config: {e}")))?;
     // 到服务器的 TCP 握手超时（对应 C# Server.timeout）
     sc.set_timeout(Duration::from_secs(server.timeout.max(1) as u64));
-    config.server.push(ServerInstanceConfig::with_server_config(sc));
-
-    // 正向代理（对应 C# TCPRelay 里 useProxy 的分支）：当前服务器带插件时直连插件端点，不经上游
-    if plugin_endpoint.is_none() {
-        config.outbound_proxy = forward_proxy_chain(&cfg.proxy)?;
-    }
-
-    Ok(config)
+    Ok(sc)
 }
 
 /// `ForwardProxyConfig` → 引擎的全局上游链（单跳）。未启用时为空链（直连）。
@@ -239,6 +502,55 @@ fn forward_proxy_chain(proxy: &ForwardProxyConfig) -> Result<Vec<OutboundProxy>,
 mod tests {
     use super::*;
     use crate::config::Server;
+
+    fn endpoint(server: &str, plugin: &str) -> ServerEndpoint {
+        ServerEndpoint {
+            server: Server {
+                server: server.into(),
+                server_port: 8388,
+                password: "pass".into(),
+                method: "aes-256-gcm".into(),
+                plugin: plugin.into(),
+                ..Default::default()
+            },
+            plugin_endpoint: None,
+        }
+    }
+
+    /// B3：filter_strategy_endpoints 严格遵守 P1 规则。
+    #[test]
+    fn strategy_endpoint_filter_follows_p1() {
+        let plain = endpoint("a.example.com", "");
+        let plugged = endpoint("b.example.com", "obfs-local");
+        let unconfigured = endpoint("", "");
+
+        // 未开转发代理：全部已配置项保留，不启用上游
+        let (kept, proxy) = filter_strategy_endpoints(
+            &[plugged.clone(), plain.clone(), unconfigured.clone()],
+            false,
+        );
+        assert_eq!((kept.len(), proxy, unconfigured.server.is_unconfigured()), (2, false, true));
+
+        // 全部无插件：保留全部并启用上游
+        let (kept, proxy) =
+            filter_strategy_endpoints(&[plain.clone(), plain.clone()], true);
+        assert_eq!((kept.len(), proxy), (2, true));
+
+        // 全部带插件：保留全部、不启用上游（插件直连，同单服模式）
+        let (kept, proxy) = filter_strategy_endpoints(&[plugged.clone(), plugged.clone()], true);
+        assert_eq!((kept.len(), proxy), (2, false));
+
+        // 混合：跳过插件服务器，仅保留无插件项并启用上游
+        let (kept, proxy) = filter_strategy_endpoints(&[plugged, plain], true);
+        assert_eq!(
+            (kept.len(), proxy, kept.iter().all(|e| e.server.plugin.is_empty())),
+            (1, true, true)
+        );
+
+        // 剔除未配置项后为空：调用方据此返回 EmptyServer
+        let (kept, _) = filter_strategy_endpoints(&[unconfigured], true);
+        assert!(kept.is_empty());
+    }
 
     fn base_config() -> GuiConfig {
         GuiConfig {

@@ -644,7 +644,8 @@ impl ConfigWindow {
                     .child(
                         v_flex().gap_1().children(
                             self.cfg.configs.iter().enumerate().map(|(index, server)| {
-                                let selected = index == self.selected;
+                                // 策略模式（index == -1，未选中任何服务器）：列表不高亮任何行
+                                let selected = self.cfg.strategy.is_empty() && index == self.selected;
                                 div()
                                     .id(("server-row", index))
                                     .test_support()

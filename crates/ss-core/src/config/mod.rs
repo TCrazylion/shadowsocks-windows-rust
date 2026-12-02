@@ -357,11 +357,25 @@ impl GuiConfig {
         cfg
     }
 
+    /// 当前生效的负载策略；`strategy` 为空或未知时返回 `None`（单服模式）。
+    pub fn active_strategy(&self) -> Option<crate::strategy::LoadStrategy> {
+        crate::strategy::LoadStrategy::from_id(&self.strategy)
+    }
+
+    /// 至少有一台填了地址的服务器（对应 C# `Configuration.CheckServer` 前置判断）。
+    pub fn has_configured_servers(&self) -> bool {
+        self.configs.iter().any(|s| !s.is_unconfigured())
+    }
+
     /// 对应 `Configuration.Process()`：加载后的规范化。
     pub fn process(&mut self) {
         self.version = crate::CONFIG_VERSION.to_string();
         if self.configs.is_empty() {
             self.configs.push(Server::default());
+        }
+        // 未知策略 ID 清空（回退单服语义；合法策略见 crate::strategy）
+        if !self.strategy.is_empty() && crate::strategy::LoadStrategy::from_id(&self.strategy).is_none() {
+            self.strategy.clear();
         }
         if self.index == -1 && self.strategy.is_empty() {
             self.index = 0;
@@ -369,8 +383,13 @@ impl GuiConfig {
         if self.index >= self.configs.len() as i32 {
             self.index = self.configs.len() as i32 - 1;
         }
-        if self.index < 0 {
-            self.index = 0;
+        // 策略模式下 index 语义为 -1（C# 语义），不能被钳回 0
+        if self.strategy.is_empty() {
+            if self.index < 0 {
+                self.index = 0;
+            }
+        } else if self.index < -1 {
+            self.index = -1;
         }
         // 对应 C# Process 里的 config.proxy.CheckConfig()
         self.proxy.check_config();
@@ -779,5 +798,42 @@ mod tests {
         assert_eq!(cfg.configs.len(), 1);
         assert!(dir.path().join(CONFIG_FILE).exists());
         assert!(dir.path().join(format!("{CONFIG_FILE}.bak")).exists());
+    }
+
+    /// 策略模式：合法策略保留 `index == -1`（B2）；未知策略清空并回退 `index == 0`。
+    #[test]
+    fn process_keeps_index_minus_one_in_strategy_mode() {
+        let json = r#"{
+          "strategy": "com.shadowsocks.strategy.ha", "index": -1,
+          "configs": [
+            {"server": "a.example.com", "server_port": 8388, "password": "p", "method": "aes-256-gcm"},
+            {"server": "b.example.com", "server_port": 8389, "password": "p", "method": "aes-256-gcm"}
+          ]
+        }"#;
+        let mut cfg: GuiConfig = serde_json::from_str(json).unwrap();
+        cfg.process();
+        assert_eq!(
+            (
+                cfg.strategy.as_str(),
+                cfg.index,
+                cfg.active_strategy(),
+                cfg.has_configured_servers(),
+            ),
+            (
+                "com.shadowsocks.strategy.ha",
+                -1,
+                Some(crate::strategy::LoadStrategy::HighAvailability),
+                true,
+            )
+        );
+
+        // 未知策略被清空：index == -1 失去策略语义，回退到第 0 台
+        let mut cfg: GuiConfig =
+            serde_json::from_str::<GuiConfig>(r#"{"strategy": "nope", "index": -1}"#).unwrap();
+        cfg.process();
+        assert_eq!(
+            (cfg.strategy.as_str(), cfg.index, cfg.active_strategy(), cfg.has_configured_servers()),
+            ("", 0, None, false)
+        );
     }
 }

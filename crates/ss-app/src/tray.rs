@@ -87,6 +87,8 @@ const ID_PLUGIN_OUTPUT: &str = "plugin_output";
 const ID_QUIT: &str = "quit";
 /// 服务器条目 id 前缀："srv-<index>"
 const ID_SERVER_PREFIX: &str = "srv-";
+/// 策略条目 id 前缀："strategy-<策略 ID>"（如 strategy-com.shadowsocks.strategy.balancing）
+const ID_STRATEGY_PREFIX: &str = "strategy-";
 
 // ---------------------------------------------------------------------------
 // 跨线程通知
@@ -492,6 +494,9 @@ struct TrayState {
     share_servers: MenuItem,
     scan_qrcode: MenuItem,
     import_clipboard: MenuItem,
+    /// 服务器子菜单里的策略项（重建子菜单时一并装回并同步勾选）
+    strategy_balancing: CheckMenuItem,
+    strategy_ha: CheckMenuItem,
     icons: Icons,
     traffic: TrafficTracker,
     last_activity: TrafficActivity,
@@ -511,10 +516,14 @@ fn tooltip_text(cfg: &GuiConfig) -> String {
     } else {
         t!("tray.tooltip_pac").to_string()
     };
-    let server = cfg
-        .current_server()
-        .map(server_label)
-        .unwrap_or_default();
+    // 第三行：策略模式显示策略名（对应 C# GetCurrentStrategy().Name），否则显示当前服务器
+    let server = match cfg.active_strategy() {
+        Some(strategy) => crate::i18n::strategy_label(strategy),
+        None => cfg
+            .current_server()
+            .map(server_label)
+            .unwrap_or_default(),
+    };
     format!("Shadowsocks {}\n{status}\n{server}", ss_core::APP_VERSION)
 }
 
@@ -568,6 +577,22 @@ fn run_tray(app: AppHandle) {
     let scan_qrcode = MenuItem::with_id(ID_SCAN_QRCODE, t!("tray.scan_qrcode"), true, None);
     let import_clipboard =
         MenuItem::with_id(ID_IMPORT_CLIPBOARD, t!("tray.import_clipboard"), true, None);
+
+    // ---- 负载策略（顺序同 C# StrategyManager；条目始终显示，勾选随配置刷新）----
+    let strategy_balancing = CheckMenuItem::with_id(
+        format!("{ID_STRATEGY_PREFIX}{}", ss_core::strategy::STRATEGY_BALANCING_ID),
+        crate::i18n::strategy_label(ss_core::strategy::LoadStrategy::Balancing),
+        true,
+        cfg.strategy == ss_core::strategy::STRATEGY_BALANCING_ID,
+        None,
+    );
+    let strategy_ha = CheckMenuItem::with_id(
+        format!("{ID_STRATEGY_PREFIX}{}", ss_core::strategy::STRATEGY_HA_ID),
+        crate::i18n::strategy_label(ss_core::strategy::LoadStrategy::HighAvailability),
+        true,
+        cfg.strategy == ss_core::strategy::STRATEGY_HA_ID,
+        None,
+    );
 
     // ---- PAC（顺序同 C#：本地 / 在线二选一，然后是各自相关的操作）----
     let pac_local = CheckMenuItem::with_id(ID_PAC_LOCAL, t!("tray.local_pac"), true, !cfg.useOnlinePac, None);
@@ -689,6 +714,8 @@ fn run_tray(app: AppHandle) {
         share_servers,
         scan_qrcode,
         import_clipboard,
+        strategy_balancing,
+        strategy_ha,
         icons,
         traffic: TrafficTracker::default(),
         last_activity: initial_activity,
@@ -725,10 +752,20 @@ fn run_tray(app: AppHandle) {
     tracing::info!("tray thread stopped");
 }
 
-/// 重建服务器子菜单（最多 20 项 + 越界时补当前选中项，对应 C# UpdateServersMenu）。
+/// 重建服务器子菜单（策略在前 + 分隔线 + 服务器，最多 20 项 + 越界时补当前选中项，
+/// 对应 C# UpdateServersMenu）。
 fn rebuild_servers_menu(tray: &TrayState, cfg: &GuiConfig) {
     let menu = &tray.menu.servers;
     while menu.remove_at(0).is_some() {}
+
+    // 策略项始终显示（与 C# 一致）；重建时装回句柄并同步勾选，刷新服务器列表后不消失
+    tray.strategy_balancing
+        .set_checked(cfg.strategy == ss_core::strategy::STRATEGY_BALANCING_ID);
+    tray.strategy_ha
+        .set_checked(cfg.strategy == ss_core::strategy::STRATEGY_HA_ID);
+    let _ = menu.append(&tray.strategy_balancing);
+    let _ = menu.append(&tray.strategy_ha);
+    let _ = menu.append(&PredefinedMenuItem::separator());
 
     let current = cfg.index.max(0) as usize;
     let mut shown = 0usize;
@@ -736,7 +773,8 @@ fn rebuild_servers_menu(tray: &TrayState, cfg: &GuiConfig) {
         if shown >= MAX_SERVER_ITEMS && index != current {
             continue;
         }
-        let marker = if index == current { "● " } else { "" };
+        // 圆点只标单服模式的当前服务器；策略模式（index == -1）下不标任何服务器
+        let marker = if cfg.strategy.is_empty() && index == current { "● " } else { "" };
         let item = MenuItem::with_id(
             format!("{ID_SERVER_PREFIX}{index}"),
             format!("{marker}{}", server_label(server)),
@@ -930,6 +968,9 @@ fn handle_menu_event(state: &SharedTray, id: &str) {
                 if let Ok(index) = index.parse::<usize>() {
                     app.send(Command::SelectServer(index));
                 }
+            } else if let Some(strategy) = id.strip_prefix(ID_STRATEGY_PREFIX) {
+                // 对应 AStrategyItem_Click：选中策略即放弃具体服务器（index == -1）
+                app.send(Command::SelectStrategy(strategy.to_string()));
             }
         }
     }
@@ -1154,5 +1195,38 @@ mod tests {
         assert_ne!(out_px, idle_px);
         assert_ne!(in_px, out_px);
         assert!(both_px != in_px && both_px != out_px);
+    }
+
+    /// 策略模式下 tooltip 第三行是策略名（对应 C# GetCurrentStrategy().Name）。
+    #[test]
+    fn tooltip_shows_the_strategy_name_in_strategy_mode() {
+        let cfg = GuiConfig {
+            strategy: ss_core::strategy::STRATEGY_BALANCING_ID.to_string(),
+            index: -1,
+            ..GuiConfig::default()
+        };
+        let text = tooltip_text(&cfg);
+        let third = text.lines().nth(2).expect("tooltip has a third line");
+        assert_eq!(
+            third,
+            crate::i18n::strategy_label(ss_core::strategy::LoadStrategy::Balancing)
+        );
+    }
+
+    /// 单服模式下 tooltip 第三行仍是当前服务器名。
+    #[test]
+    fn tooltip_shows_the_server_name_in_single_server_mode() {
+        let cfg = GuiConfig {
+            index: 0,
+            configs: vec![ss_core::config::Server {
+                server: "192.168.1.1".into(),
+                password: "secret".into(),
+                ..Default::default()
+            }],
+            ..GuiConfig::default()
+        };
+        let text = tooltip_text(&cfg);
+        let third = text.lines().nth(2).expect("tooltip has a third line");
+        assert_eq!(third, server_label(&cfg.configs[0]));
     }
 }
