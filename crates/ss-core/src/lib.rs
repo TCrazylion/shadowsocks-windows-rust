@@ -27,6 +27,7 @@ pub mod protocol;
 pub mod qrcode;
 pub mod ssengine;
 pub mod startup;
+pub mod strategy;
 pub mod subscription;
 pub mod sysproxy;
 

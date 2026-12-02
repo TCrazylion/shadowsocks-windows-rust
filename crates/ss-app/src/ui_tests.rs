@@ -195,6 +195,57 @@ fn config_window_blocks_an_invalid_server_with_a_dialog(cx: &mut TestAppContext)
     assert!(app.snapshot().configs[0].server.is_empty());
 }
 
+/// 策略模式（index == -1 + strategy）打开配置窗口：正常渲染、不报错、不 panic。
+#[gpui_kit::test]
+fn config_window_renders_in_strategy_mode(cx: &mut TestAppContext) {
+    use ss_core::config::Server;
+    use ss_core::strategy::STRATEGY_BALANCING_ID;
+
+    let _serial = serial();
+    let dir = tempfile::tempdir().unwrap();
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    let cfg = GuiConfig {
+        firstRun: false,
+        localPort: free_port(),
+        pacPort: free_port(),
+        strategy: STRATEGY_BALANCING_ID.into(),
+        index: -1,
+        configs: vec![Server {
+            server: "127.0.0.1".into(),
+            password: "secret".into(),
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    // 引擎在策略模式下监听本地回环端口属预期；系统代理保持未启用
+    let buffer = ss_core::logging::init(dir.path(), false);
+    let (app, _startup_error) =
+        runtime.block_on(CoreController::start(dir.path().to_path_buf(), cfg, buffer));
+    cx.update(gpui_kit::init);
+    let (handle, _view) = open_config_window(cx, &app);
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+    })
+    .unwrap();
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(
+            window.try_find(("server-row", 0usize)).is_some(),
+            "server rows still render in strategy mode"
+        );
+        assert!(
+            window.try_find("dialog").is_none(),
+            "strategy mode must not raise an error dialog"
+        );
+    })
+    .unwrap();
+}
+
 #[gpui_kit::test]
 fn log_window_shows_new_lines_and_persists_preferences(cx: &mut TestAppContext) {
     let _serial = serial();

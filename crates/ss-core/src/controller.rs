@@ -19,7 +19,8 @@ use crate::logging::LogBuffer;
 use crate::net::{FetchError, Fetcher, SUBSCRIPTION_MAX_BYTES};
 use crate::pac::{self, PacServer};
 use crate::plugin::{PluginError, PluginManager};
-use crate::ssengine::{EngineStartError, SsEngine};
+use crate::ssengine::{BalancingScheduleOptions, EngineStartError, ServerEndpoint, SsEngine};
+use crate::strategy::LoadStrategy;
 use crate::subscription::{self, ParseError, Usage};
 use crate::sysproxy::SystemProxyManager;
 
@@ -42,6 +43,8 @@ pub enum Command {
     SelectServer(usize),
     /// 按相对偏移循环切换服务器并清除负载均衡策略
     SelectRelativeServer(i32),
+    /// 切换负载策略（对应 C# `SelectStrategyIndex`）；策略 ID 非法时忽略
+    SelectStrategy(String),
     /// 保存热键配置（不重启代理引擎、不改系统代理）
     SaveHotkeyConfig(HotkeyConfig),
     /// 配置窗口 OK/Apply：整体替换配置
@@ -416,6 +419,17 @@ impl CoreController {
                     self.save_and_publish().await;
                 }
             }
+            Command::SelectStrategy(id) => {
+                // 对应 SelectStrategyIndex：选中策略即放弃具体服务器（index == -1）
+                if let Some(strategy) = LoadStrategy::from_id(&id) {
+                    self.cfg.strategy = strategy.id().to_string();
+                    self.cfg.index = -1;
+                    self.reload_or_report().await;
+                    self.save_and_publish().await;
+                } else {
+                    tracing::warn!("ignored unknown strategy id {id:?}");
+                }
+            }
             Command::SaveHotkeyConfig(hotkey) => {
                 self.cfg.hotkey = hotkey;
                 self.save_and_publish().await;
@@ -474,7 +488,9 @@ impl CoreController {
                 if count > 0 {
                     let first_new = self.cfg.configs.len();
                     self.cfg.configs.extend(servers);
+                    // 选中具体服务器即放弃负载策略（同 SelectServer）
                     self.cfg.index = first_new as i32;
+                    self.cfg.strategy.clear();
                     self.reload_or_report().await;
                     self.save_and_publish().await;
                 } else {
@@ -521,9 +537,15 @@ impl CoreController {
                 if self.cfg.configs.is_empty() {
                     self.cfg.configs.push(Server::default());
                 }
-                self.relocate_selection(previous.as_ref());
-                if previous.as_ref() != self.cfg.current_server() {
+                // 策略模式：保持 index == -1 不改回单服，直接重载策略引擎
+                if self.cfg.active_strategy().is_some() {
+                    self.cfg.index = -1;
                     self.reload_or_report().await;
+                } else {
+                    self.relocate_selection(previous.as_ref());
+                    if previous.as_ref() != self.cfg.current_server() {
+                        self.reload_or_report().await;
+                    }
                 }
                 self.publish_online_sources();
                 self.save_and_publish().await;
@@ -574,6 +596,7 @@ impl CoreController {
     /// 对应 C# `UpdateOnlineConfigInternal` + `UpdateOnlineConfig`：
     /// 下载并解析，整组替换后按 host:port 找回选中项（找不到回到第 0 台）。
     /// 只有选中服务器的定义变了才重启引擎（C# 每次更新都重启）。
+    /// 策略模式下保持 `index == -1` 不改回单服，直接整池重载策略引擎。
     async fn update_online_config(&mut self, url: &str) -> Result<usize, OnlineConfigError> {
         let fetcher = Fetcher::new(&self.cfg, self.app.engine_port());
         let body = fetcher.fetch(url, SUBSCRIPTION_MAX_BYTES).await?;
@@ -582,9 +605,14 @@ impl CoreController {
         let previous = self.cfg.current_server().cloned();
         let count = fresh.servers.len();
         subscription::replace_group(&mut self.cfg.configs, url, fresh.servers);
-        self.relocate_selection(previous.as_ref());
-        if previous.as_ref() != self.cfg.current_server() {
+        if self.cfg.active_strategy().is_some() {
+            self.cfg.index = -1;
             self.reload_or_report().await;
+        } else {
+            self.relocate_selection(previous.as_ref());
+            if previous.as_ref() != self.cfg.current_server() {
+                self.reload_or_report().await;
+            }
         }
         tracing::info!("updated {count} server(s) from {url}");
         self.source_states.insert(
@@ -681,46 +709,61 @@ impl CoreController {
             }
         }
 
-        // 3. 插件（仅当前服务器）
-        let current = self.cfg.current_server_or_default();
-
-        // 尚未配置服务器（首次运行，或用户还没填地址）：这是正常的初始状态而不是错误。
-        // 本地代理先不启动，等配置保存后再起；C# 版在此处同样不报错。
-        let unconfigured = current.is_unconfigured();
-        let endpoint: Option<SocketAddr> = if unconfigured {
-            tracing::info!(
-                "no server configured yet; the local proxy stays off until one is saved"
-            );
-            None
-        } else {
-            match self
-                .plugins
-                .ensure_running(&current, self.cfg.showPluginOutput)
-            {
-                Ok(endpoint) => endpoint,
-                Err(source) => {
-                    tracing::error!("failed to start plugin {:?}: {source}", current.plugin);
-                    errors.push(AppError::Plugin {
-                        plugin: current.plugin.clone(),
-                        source,
-                    });
-                    None
+        // 3+4. 插件与引擎：单服模式（现状） vs 负载策略模式（WP10）
+        match self.cfg.active_strategy() {
+            Some(strategy) => {
+                // 尚未配置任何服务器：静默不启动引擎（同单服未配置）
+                if !self.cfg.has_configured_servers() {
+                    tracing::info!(
+                        "strategy {strategy:?} with no configured server; the local proxy stays off until one is saved"
+                    );
+                } else {
+                    self.run_strategy_mode(&mut errors).await;
                 }
             }
-        };
+            None => {
+                // 插件（仅当前服务器）
+                let current = self.cfg.current_server_or_default();
 
-        // 4. 引擎
-        if !unconfigured {
-            match SsEngine::start(&self.cfg, endpoint).await {
-                Ok(engine) => {
-                    let flow_stat = engine.flow_stat();
-                    self.engine = Some(engine);
-                    self.app.set_engine_port(Some(self.cfg.localPort));
-                    self.app.set_flow_stat(Some(flow_stat));
-                }
-                Err(e) => {
-                    tracing::error!("failed to start local server: {e}");
-                    errors.push(AppError::Engine(e));
+                // 尚未配置服务器（首次运行，或用户还没填地址）：这是正常的初始状态而不是错误。
+                // 本地代理先不启动，等配置保存后再起；C# 版在此处同样不报错。
+                let unconfigured = current.is_unconfigured();
+                let endpoint: Option<SocketAddr> = if unconfigured {
+                    tracing::info!(
+                        "no server configured yet; the local proxy stays off until one is saved"
+                    );
+                    None
+                } else {
+                    match self
+                        .plugins
+                        .ensure_running(&current, self.cfg.showPluginOutput)
+                    {
+                        Ok(endpoint) => endpoint,
+                        Err(source) => {
+                            tracing::error!("failed to start plugin {:?}: {source}", current.plugin);
+                            errors.push(AppError::Plugin {
+                                plugin: current.plugin.clone(),
+                                source,
+                            });
+                            None
+                        }
+                    }
+                };
+
+                // 引擎
+                if !unconfigured {
+                    match SsEngine::start(&self.cfg, endpoint).await {
+                        Ok(engine) => {
+                            let flow_stat = engine.flow_stat();
+                            self.engine = Some(engine);
+                            self.app.set_engine_port(Some(self.cfg.localPort));
+                            self.app.set_flow_stat(Some(flow_stat));
+                        }
+                        Err(e) => {
+                            tracing::error!("failed to start local server: {e}");
+                            errors.push(AppError::Engine(e));
+                        }
+                    }
                 }
             }
         }
@@ -733,6 +776,75 @@ impl CoreController {
             0 => Ok(()),
             1 => Err(errors.pop().expect("one error")),
             _ => Err(AppError::Multiple(errors)),
+        }
+    }
+
+    /// 负载策略模式下的插件与引擎启动（对应 C# 多服策略 + WP10 P1 规则）。
+    ///
+    /// 插件：为每台已配置服务器各起一个插件进程并指向各自端点；
+    /// 开着转发代理且池里存在无插件已配置服务器时（P1），跳过带插件的服务器，
+    /// 不启动它们的插件进程（引擎侧 `filter_strategy_endpoints` 会做同样的筛选）。
+    /// 单台插件失败记 warn 跳过；全部失败则不启动引擎并返回错误。
+    async fn run_strategy_mode(&mut self, errors: &mut Vec<AppError>) {
+        let use_proxy = self.cfg.proxy.useProxy;
+        let has_plain = self
+            .cfg
+            .configs
+            .iter()
+            .any(|s| !s.is_unconfigured() && s.plugin.trim().is_empty());
+        let skip_plugin_servers = use_proxy && has_plain;
+
+        let mut endpoints: Vec<ServerEndpoint> = Vec::new();
+        let mut plugin_failures: Vec<AppError> = Vec::new();
+        for server in &self.cfg.configs {
+            if server.is_unconfigured() {
+                continue;
+            }
+            if skip_plugin_servers && !server.plugin.trim().is_empty() {
+                tracing::warn!(
+                    "forward proxy is on with mixed plugin/plain servers; skipping plugin server {:?}",
+                    server.identifier()
+                );
+                continue;
+            }
+            match self
+                .plugins
+                .ensure_running(server, self.cfg.showPluginOutput)
+            {
+                Ok(plugin_endpoint) => endpoints.push(ServerEndpoint {
+                    server: server.clone(),
+                    plugin_endpoint,
+                }),
+                Err(source) => {
+                    tracing::warn!("failed to start plugin {:?}: {source}", server.plugin);
+                    plugin_failures.push(AppError::Plugin {
+                        plugin: server.plugin.clone(),
+                        source,
+                    });
+                }
+            }
+        }
+
+        if endpoints.is_empty() {
+            // 全部插件的启动都失败：不启动引擎，把错误交给用户
+            tracing::error!("every strategy server failed to start its plugin; engine stays off");
+            errors.extend(plugin_failures);
+            return;
+        }
+
+        match SsEngine::start_with_endpoints(&self.cfg, endpoints, BalancingScheduleOptions::default())
+            .await
+        {
+            Ok(engine) => {
+                let flow_stat = engine.flow_stat();
+                self.engine = Some(engine);
+                self.app.set_engine_port(Some(self.cfg.localPort));
+                self.app.set_flow_stat(Some(flow_stat));
+            }
+            Err(e) => {
+                tracing::error!("failed to start local server: {e}");
+                errors.push(AppError::Engine(e));
+            }
         }
     }
 

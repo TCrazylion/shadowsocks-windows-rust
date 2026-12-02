@@ -243,6 +243,23 @@ pub fn server_label(server: &Server) -> String {
     server_label_in(server, &rust_i18n::locale())
 }
 
+/// 负载策略的显示名（对应 C# `Strategy.Name`）：托盘服务器子菜单的策略项与 tooltip 第三行。
+pub fn strategy_label(strategy: ss_core::strategy::LoadStrategy) -> String {
+    strategy_label_in(strategy, &rust_i18n::locale())
+}
+
+/// 同 [`strategy_label`]，显式指定语言（测试用）。
+pub fn strategy_label_in(strategy: ss_core::strategy::LoadStrategy, locale: &str) -> String {
+    match strategy {
+        ss_core::strategy::LoadStrategy::Balancing => {
+            t!("tray.strategy_balancing", locale = locale).to_string()
+        }
+        ss_core::strategy::LoadStrategy::HighAvailability => {
+            t!("tray.strategy_ha", locale = locale).to_string()
+        }
+    }
+}
+
 /// 同 [`server_label`]，显式指定语言（测试用）。
 pub fn server_label_in(server: &Server, locale: &str) -> String {
     if server.is_unconfigured() {
@@ -400,6 +417,15 @@ mod tests {
         assert_eq!(en[0], "Invalid URL: ftp://x");
         assert_eq!(zh[1], "服务器返回 HTTP 503");
         assert_eq!(en[3], "The response exceeds the 1024-byte limit");
+    }
+
+    #[test]
+    fn strategy_labels_are_translated_per_language() {
+        use ss_core::strategy::LoadStrategy;
+        assert_eq!(strategy_label_in(LoadStrategy::Balancing, "en"), "Load Balance");
+        assert_eq!(strategy_label_in(LoadStrategy::HighAvailability, "en"), "High Availability");
+        assert_eq!(strategy_label_in(LoadStrategy::Balancing, "zh-CN"), "负载均衡");
+        assert_eq!(strategy_label_in(LoadStrategy::HighAvailability, "zh-CN"), "高可用");
     }
 
     /// 文案表自检：两种语言的键集合必须一致，占位符也必须一致。
