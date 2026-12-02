@@ -13,7 +13,7 @@
 
 use rust_i18n::t;
 
-use ss_core::config::Server;
+use ss_core::config::{ForwardProxyError, Server};
 use ss_core::controller::AppError;
 use ss_core::controller::OnlineConfigError;
 use ss_core::net::FetchError;
@@ -161,6 +161,9 @@ pub fn error_message_in(error: &AppError, locale: &str) -> String {
             EngineStartError::Other(message) => {
                 t!("error.engine_other", locale = locale, message = message).to_string()
             }
+            EngineStartError::InvalidForwardProxy(error) => {
+                forward_proxy_error_message(error, locale)
+            }
         },
         AppError::Pac(message) => {
             t!("error.pac_start_failed", locale = locale, message = message).to_string()
@@ -204,6 +207,15 @@ pub fn fetch_error_message_in(error: &FetchError, locale: &str) -> String {
         FetchError::Other(message) => {
             t!("error.fetch_other", locale = locale, message = message).to_string()
         }
+    }
+}
+
+/// 正向代理设置不合法的原因（窗口校验与引擎启动错误共用）。
+pub fn forward_proxy_error_message(error: &ForwardProxyError, locale: &str) -> String {
+    match error {
+        ForwardProxyError::BlankAddress => t!("forward.address_required", locale = locale).to_string(),
+        ForwardProxyError::PortOutOfRange => t!("forward.port_range", locale = locale).to_string(),
+        ForwardProxyError::IncompleteAuth => t!("forward.auth_pair", locale = locale).to_string(),
     }
 }
 
@@ -424,11 +436,12 @@ mod tests {
                 placeholders(zh_value),
                 "placeholders differ for {key}"
             );
-            // 分组前缀：tray / config / log / dialog / error 是 WP1 定下的，online 是在线配置窗口（WP4）
+            // 分组前缀：tray / config / log / dialog / error 是 WP1 定下的，
+            // online 是在线配置窗口（WP4），forward 是正向代理设置窗口（WP5）
             let group = key.split('.').next().unwrap_or_default();
             assert!(
-                ["tray", "config", "log", "dialog", "error", "online"].contains(&group),
-                "{key} is not under tray/config/log/dialog/error/online"
+                ["tray", "config", "log", "dialog", "error", "online", "forward"].contains(&group),
+                "{key} is not under tray/config/log/dialog/error/online/forward"
             );
         }
     }

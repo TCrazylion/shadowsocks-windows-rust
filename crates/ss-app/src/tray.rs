@@ -66,6 +66,7 @@ const ID_SECURE_PAC: &str = "secure_pac";
 const ID_EDIT_PAC_FILE: &str = "edit_pac_file";
 const ID_EDIT_USER_RULE: &str = "edit_user_rule";
 const ID_EDIT_ONLINE_PAC: &str = "edit_online_pac";
+const ID_FORWARD_PROXY: &str = "forward_proxy";
 const ID_ONLINE_CONFIG: &str = "online_config";
 const ID_SHARE_LAN: &str = "share_lan";
 const ID_AUTO_START: &str = "auto_start";
@@ -375,6 +376,9 @@ fn run_tray(app: AppHandle) {
     let _ = pac_menu.append(&copy_pac_url);
     let _ = pac_menu.append(&edit_online_pac);
 
+    // ---- 正向代理设置（位置同 C#：PAC 之后、在线配置之前）----
+    let forward_proxy = MenuItem::with_id(ID_FORWARD_PROXY, t!("tray.forward_proxy"), true, None);
+
     // ---- 在线配置 ----
     let online_config = MenuItem::with_id(ID_ONLINE_CONFIG, t!("tray.online_config"), true, None);
 
@@ -409,6 +413,7 @@ fn run_tray(app: AppHandle) {
     let _ = menu.append(&proxy_menu);
     let _ = menu.append(&servers_top);
     let _ = menu.append(&pac_menu);
+    let _ = menu.append(&forward_proxy);
     let _ = menu.append(&online_config);
     let _ = menu.append(&share_lan);
     let _ = menu.append(&auto_start);
@@ -601,6 +606,7 @@ fn handle_menu_event(state: &SharedTray, id: &str) {
         }
         ID_COPY_PAC_URL => crate::bridge::send(UiCommand::CopyPacUrl),
         ID_ONLINE_CONFIG => crate::bridge::send(UiCommand::OpenOnlineConfigWindow),
+        ID_FORWARD_PROXY => crate::bridge::send(UiCommand::OpenForwardProxyWindow),
         ID_SECURE_PAC => {
             let secure = !app.snapshot().secureLocalPac;
             app.send(Command::SetSecureLocalPac(secure));

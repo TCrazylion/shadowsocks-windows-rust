@@ -15,12 +15,12 @@ use std::time::Duration;
 use shadowsocks::config::{Mode, ServerAddr, ServerConfig};
 use shadowsocks::crypto::CipherKind;
 use shadowsocks_service::config::{
-    Config as SsConfig, ConfigType, LocalConfig, LocalInstanceConfig, ProtocolType,
-    ServerInstanceConfig,
+    Config as SsConfig, ConfigType, LocalConfig, LocalInstanceConfig, OutboundProxy,
+    OutboundProxyAuth, OutboundProxyProtocol, ProtocolType, ServerInstanceConfig,
 };
 use shadowsocks_service::local;
 
-use crate::config::GuiConfig;
+use crate::config::{ForwardProxyConfig, ForwardProxyError, GuiConfig};
 
 /// 引擎实际支持的加密方法列表（供 GUI 下拉框与校验使用）。
 /// 与 C# 版的差异：引擎（shadowsocks-crypto）不支持 `aes-192-gcm`
@@ -49,6 +49,8 @@ pub enum EngineStartError {
     PortReserved(u16),
     #[error("unsupported encryption method {method:?}")]
     UnsupportedMethod { method: String },
+    #[error("invalid forward proxy: {0}")]
+    InvalidForwardProxy(#[from] ForwardProxyError),
     #[error("local server failed to start: {0}")]
     Other(String),
 }
@@ -187,7 +189,34 @@ pub fn build_config(
     sc.set_timeout(Duration::from_secs(server.timeout.max(1) as u64));
     config.server.push(ServerInstanceConfig::with_server_config(sc));
 
+    // 正向代理（对应 C# TCPRelay 里 useProxy 的分支）：当前服务器带插件时直连插件端点，不经上游
+    if plugin_endpoint.is_none() {
+        config.outbound_proxy = forward_proxy_chain(&cfg.proxy)?;
+    }
+
     Ok(config)
+}
+
+/// `ForwardProxyConfig` → 引擎的全局上游链（单跳）。未启用时为空链（直连）。
+fn forward_proxy_chain(proxy: &ForwardProxyConfig) -> Result<Vec<OutboundProxy>, ForwardProxyError> {
+    if !proxy.useProxy {
+        return Ok(Vec::new());
+    }
+    proxy.validate()?;
+    let protocol = match proxy.proxyType {
+        ForwardProxyConfig::PROXY_HTTP => OutboundProxyProtocol::Http,
+        _ => OutboundProxyProtocol::Socks5,
+    };
+    let auth = proxy.has_auth().then(|| OutboundProxyAuth {
+        username: proxy.authUser.trim().to_string(),
+        password: proxy.authPwd.clone(),
+    });
+    Ok(vec![OutboundProxy {
+        protocol,
+        host: proxy.proxyServer.trim().to_string(),
+        port: proxy.proxyPort,
+        auth,
+    }])
 }
 
 #[cfg(test)]
@@ -252,5 +281,85 @@ mod tests {
     fn empty_server_rejected() {
         let cfg = GuiConfig::default();
         assert!(build_config(&cfg, None).is_err());
+    }
+
+    fn proxy_cfg(proxy: ForwardProxyConfig) -> GuiConfig {
+        GuiConfig {
+            proxy,
+            ..base_config()
+        }
+    }
+
+    #[test]
+    fn forward_proxy_maps_to_the_engine_chain() {
+        // 未启用：空链
+        let config = build_config(&proxy_cfg(ForwardProxyConfig::default()), None).unwrap();
+        assert!(config.outbound_proxy.is_empty());
+
+        // SOCKS5，不带认证
+        let socks = ForwardProxyConfig {
+            useProxy: true,
+            proxyType: 0,
+            proxyServer: " 127.0.0.1 ".into(),
+            proxyPort: 1081,
+            ..Default::default()
+        };
+        let config = build_config(&proxy_cfg(socks.clone()), None).unwrap();
+        assert_eq!(
+            config.outbound_proxy,
+            vec![OutboundProxy {
+                protocol: OutboundProxyProtocol::Socks5,
+                host: "127.0.0.1".into(),
+                port: 1081,
+                auth: None,
+            }]
+        );
+
+        // HTTP，带认证（C# 的 useAuth 从不被窗口设置，以用户名 + 密码都非空为准）
+        let http = ForwardProxyConfig {
+            useProxy: true,
+            proxyType: 1,
+            proxyServer: "corp".into(),
+            proxyPort: 3128,
+            useAuth: false,
+            authUser: " alice ".into(),
+            authPwd: "pw".into(),
+            ..Default::default()
+        };
+        let config = build_config(&proxy_cfg(http), None).unwrap();
+        assert_eq!(
+            config.outbound_proxy,
+            vec![OutboundProxy {
+                protocol: OutboundProxyProtocol::Http,
+                host: "corp".into(),
+                port: 3128,
+                auth: Some(OutboundProxyAuth {
+                    username: "alice".into(),
+                    password: "pw".into(),
+                }),
+            }]
+        );
+
+        // 只填了用户名：拒绝启动，而不是带一个残缺的认证去连
+        let broken = ForwardProxyConfig {
+            useProxy: true,
+            proxyServer: "corp".into(),
+            proxyPort: 3128,
+            authUser: "alice".into(),
+            ..Default::default()
+        };
+        assert!(matches!(
+            build_config(&proxy_cfg(broken), None),
+            Err(EngineStartError::InvalidForwardProxy(
+                ForwardProxyError::IncompleteAuth
+            ))
+        ));
+
+        // 当前服务器带插件：直连插件端点，不设上游
+        let endpoint = SocketAddr::from(([127, 0, 0, 1], 54321u16));
+        let mut with_plugin = proxy_cfg(socks);
+        with_plugin.configs[0].plugin = "obfs-local".into();
+        let config = build_config(&with_plugin, Some(endpoint)).unwrap();
+        assert!(config.outbound_proxy.is_empty());
     }
 }

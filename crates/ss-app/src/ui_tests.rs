@@ -22,8 +22,8 @@ use ss_core::controller::{AppHandle, Command, CoreController};
 
 use crate::bridge::AppModel;
 use crate::windows::{
-    config_window::ConfigWindow, log_window::LogWindow,
-    online_config_window::OnlineConfigWindow,
+    config_window::ConfigWindow, forward_proxy_window::ForwardProxyWindow,
+    log_window::LogWindow, online_config_window::OnlineConfigWindow,
 };
 
 /// 让本文件里的 UI 测试串行执行。
@@ -602,4 +602,169 @@ fn online_config_window_adds_updates_and_removes_sources(cx: &mut TestAppContext
     })
     .unwrap();
     assert!(GuiConfig::load(dir.path()).onlineConfigSource.is_empty());
+}
+
+/// 打开真实的"正向代理设置"窗口。
+fn open_forward_proxy_window(
+    cx: &mut TestAppContext,
+    app: &AppHandle,
+) -> (AnyWindowHandle, Entity<ForwardProxyWindow>) {
+    let app = app.clone();
+    cx.update(|cx| {
+        let model = cx.new(|cx| AppModel::new(app.clone(), cx));
+        gpui_kit::open_window(
+            crate::bridge::forward_proxy_window_options(),
+            cx,
+            |window, cx| {
+                cx.new(|cx| ForwardProxyWindow::new(app.clone(), model, window, cx))
+            },
+        )
+        .expect("open forward proxy window")
+    })
+}
+
+/// "正向代理设置"窗口：三种模式切换、字段随之可用、校验门控"保存"、HTTP 的 UDP 提示，
+/// 保存后经控制器落盘（隐藏的 proxyTimeout 原值保留）。
+#[gpui_kit::test]
+fn forward_proxy_window_validates_and_saves(cx: &mut TestAppContext) {
+    let _serial = serial();
+    let dir = tempfile::tempdir().unwrap();
+    let (_runtime, app) = start_controller(dir.path());
+    cx.update(gpui_kit::init);
+    let (handle, _view) = open_forward_proxy_window(cx, &app);
+
+    // 初始（未启用）：不使用代理，保存可用，没有错误提示
+    // （Input 的 disabled 状态不上报给测试框架，字段是否变灰留给目测）
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        // RadioGroup 给单选项分配的是下标 id：0 = 不使用代理，1 = SOCKS5，2 = HTTP
+        let radio = window.within("proxy-mode").find(0usize);
+        assert_eq!(radio.checked(), Some(true));
+        assert_ne!(window.find("save").disabled(), Some(true));
+        assert!(window.try_find("forward-error").is_none());
+        assert!(window.try_find("udp-hint").is_none());
+    })
+    .unwrap();
+
+    // 选 SOCKS5：地址为空 → 保存不可用并提示（说明校验已把字段当作启用）
+    cx.update_window(handle, |_, window, cx| window.within("proxy-mode").click(1usize, cx))
+        .unwrap();
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        let socks5 = window.within("proxy-mode").find(1usize);
+        assert_eq!(socks5.checked(), Some(true));
+        let no_proxy = window.within("proxy-mode").find(0usize);
+        assert_eq!(no_proxy.checked(), Some(false), "the previous mode is unchecked");
+        assert_eq!(window.find("save").disabled(), Some(true));
+        assert!(window.try_find("forward-error").is_some());
+        assert!(window.try_find("udp-hint").is_none());
+    })
+    .unwrap();
+
+    // 填地址与端口 → 可保存
+    cx.update_window(handle, |_, window, cx| {
+        window.click("forward-address", cx);
+        window.input("127.0.0.1", cx);
+        window.click("forward-port", cx);
+        window.input("1081", cx);
+    })
+    .unwrap();
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert_ne!(window.find("save").disabled(), Some(true));
+        assert!(window.try_find("forward-error").is_none());
+        // 只填用户名 → 用户名与密码必须同时提供
+        window.click("forward-username", cx);
+        window.input("alice", cx);
+    })
+    .unwrap();
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(window.find("save").disabled(), Some(true));
+        window.click("forward-password", cx);
+        window.input("s3cret", cx);
+    })
+    .unwrap();
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert_ne!(window.find("save").disabled(), Some(true));
+        // 切到 HTTP：出现 UDP 提示
+        window.within("proxy-mode").click(2usize, cx);
+    })
+    .unwrap();
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("udp-hint").is_some());
+        // 按钮固定在底部，不被表单挤出窗口
+        let save = window.find("save");
+        assert!(
+            save.bounds().bottom() <= window.viewport_size().height,
+            "{:?}",
+            save.bounds()
+        );
+        window.click("save", cx);
+    })
+    .unwrap();
+
+    wait_until(|| app.snapshot().proxy.useProxy);
+    let proxy = app.snapshot().proxy;
+    assert_eq!(proxy.proxyType, 1);
+    assert_eq!(proxy.proxyServer, "127.0.0.1");
+    assert_eq!(proxy.proxyPort, 1081);
+    assert_eq!(proxy.authUser, "alice");
+    assert_eq!(proxy.authPwd, "s3cret");
+    assert!(proxy.useAuth);
+    assert_eq!(proxy.proxyTimeout, 3, "the hidden timeout keeps its value");
+    wait_until(|| GuiConfig::load(dir.path()).proxy == proxy);
+
+    // 保存后窗口关闭
+    cx.update_window(handle, |_, _, _| {})
+        .expect_err("the window closes after saving");
+}
+
+/// 当前服务器带插件时，窗口提示正向代理对它不生效（C# 是静默跳过）。
+#[gpui_kit::test]
+fn forward_proxy_window_warns_when_the_server_has_a_plugin(cx: &mut TestAppContext) {
+    use ss_core::config::{ForwardProxyConfig, Server};
+
+    let _serial = serial();
+    let dir = tempfile::tempdir().unwrap();
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    let cfg = GuiConfig {
+        firstRun: false,
+        localPort: free_port(),
+        pacPort: free_port(),
+        configs: vec![Server {
+            server: "127.0.0.1".into(),
+            password: "secret".into(),
+            plugin: "obfs-local".into(),
+            ..Default::default()
+        }],
+        proxy: ForwardProxyConfig {
+            useProxy: true,
+            proxyServer: "127.0.0.1".into(),
+            proxyPort: 1081,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    // 插件程序不存在：引擎与插件都起不来属预期，这里只看窗口
+    let buffer = ss_core::logging::init(dir.path(), false);
+    let (app, _startup_error) =
+        runtime.block_on(CoreController::start(dir.path().to_path_buf(), cfg, buffer));
+    cx.update(gpui_kit::init);
+    let (handle, _view) = open_forward_proxy_window(cx, &app);
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("plugin-hint").is_some());
+        let socks5 = window.within("proxy-mode").find(1usize);
+        assert_eq!(socks5.checked(), Some(true), "restored from the config");
+        assert_eq!(window.find("forward-address").value(), Some("127.0.0.1"));
+        assert_eq!(window.find("forward-port").value(), Some("1081"));
+    })
+    .unwrap();
 }
