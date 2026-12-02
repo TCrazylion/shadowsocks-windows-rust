@@ -1,5 +1,8 @@
 /target
 
+# 打包输出目录（scripts/package.sh 生成，不入库）
+/dist
+
 # 本机专属的 cargo 设置（例如绕开系统代理），不随仓库分发
 /.cargo/config.toml
 
