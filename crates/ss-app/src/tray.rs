@@ -19,7 +19,7 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use rust_i18n::t;
-use ss_core::config::{GuiConfig, HotkeyConfig};
+use ss_core::config::{GuiConfig, HotkeyConfig, Server};
 use ss_core::controller::{AppHandle, Command};
 use ss_core::hotkey::HotkeyAction;
 use tray_icon::menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem, Submenu};
@@ -403,6 +403,22 @@ fn is_light_theme() -> bool {
         .unwrap_or(false)
 }
 
+/// 影响托盘图标外观的系统环境快照：浅色主题与否 + 按 DPI 派生的小图标尺寸。
+/// 系统切换深浅主题或 DPI 后值会变，据此重建图标缓存。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct IconEnv {
+    light: bool,
+    size: u32,
+}
+
+/// 取当前的图标环境（读一次系统主题与一次 DPI 尺量，不做图像合成）。
+fn current_icon_env() -> IconEnv {
+    IconEnv {
+        light: is_light_theme(),
+        size: tray_icon_size(),
+    }
+}
+
 // ---------------------------------------------------------------------------
 // 菜单与状态
 // ---------------------------------------------------------------------------
@@ -466,10 +482,9 @@ struct Icons {
 impl Icons {
     /// 对应 `SelectColorMask`：
     /// 启用+全局=蓝；启用+PAC=浅色主题用深灰、否则白；未启用=浅色主题半透明灰、否则浅灰。
-    /// 预生成 `3 × 4 = 12` 态（各含空闲 / 入站 / 出站 / 双向）并按系统 DPI 缩放缓存。
-    fn build() -> Self {
-        let light = is_light_theme();
-        let size = tray_icon_size();
+    /// 预生成 `3 × 4 = 12` 态（各含空闲 / 入站 / 出站 / 双向）并按 `env.size`（DPI 派生）缩放缓存。
+    fn build(env: IconEnv) -> Self {
+        let IconEnv { light, size } = env;
         Self {
             global: IconVariants::build(MASK_BLUE, size),
             pac: IconVariants::build(if light { MASK_ECLIPSE } else { MASK_WHITE }, size),
@@ -509,6 +524,10 @@ struct TrayState {
     strategy_balancing: CheckMenuItem,
     strategy_ha: CheckMenuItem,
     icons: Icons,
+    /// 当前 `icons` 缓存对应的系统环境（主题 + DPI）；变化时整批重建
+    icon_env: IconEnv,
+    /// 服务器子菜单展示时所用的服务器列表；点击按身份回当前列表里重新定位
+    menu_servers: Vec<Server>,
     traffic: TrafficTracker,
     last_activity: TrafficActivity,
     last_icon: (ProxyIconMode, TrafficActivity),
@@ -557,7 +576,8 @@ pub fn spawn(app: AppHandle) -> JoinHandle<()> {
 }
 
 fn run_tray(app: AppHandle) {
-    let icons = Icons::build();
+    let icon_env = current_icon_env();
+    let icons = Icons::build(icon_env);
     let cfg = app.snapshot();
     let exe = std::env::current_exe().unwrap_or_default();
 
@@ -764,13 +784,15 @@ fn run_tray(app: AppHandle) {
         strategy_balancing,
         strategy_ha,
         icons,
+        icon_env,
+        menu_servers: Vec::new(),
         traffic: TrafficTracker::default(),
         last_activity: initial_activity,
         last_icon: (initial_mode, initial_activity),
     })));
     {
-        let guard = state.lock().expect("tray lock");
-        if let Some(tray) = guard.as_ref() {
+        let mut guard = state.lock().expect("tray lock");
+        if let Some(tray) = guard.as_mut() {
             rebuild_servers_menu(tray, &cfg);
         }
     }
@@ -801,9 +823,12 @@ fn run_tray(app: AppHandle) {
 
 /// 重建服务器子菜单（策略在前 + 分隔线 + 服务器，最多 20 项 + 越界时补当前选中项，
 /// 对应 C# UpdateServersMenu）。
-fn rebuild_servers_menu(tray: &TrayState, cfg: &GuiConfig) {
+/// 展示时的 `cfg.configs` 整体记入 `menu_servers`：菜单项 id 只按下标编码，
+/// 配置随后可能变化，点击时按这份快照里的服务器身份回当前列表重新定位。
+fn rebuild_servers_menu(tray: &mut TrayState, cfg: &GuiConfig) {
     let menu = &tray.menu.servers;
     while menu.remove_at(0).is_some() {}
+    tray.menu_servers = cfg.configs.clone();
 
     // 策略项始终显示（与 C# 一致）；重建时装回句柄并同步勾选，刷新服务器列表后不消失
     tray.strategy_balancing
@@ -851,6 +876,20 @@ fn rebuild_servers_menu(tray: &TrayState, cfg: &GuiConfig) {
     let _ = menu.append(&tray.share_servers);
     let _ = menu.append(&tray.scan_qrcode);
     let _ = menu.append(&tray.import_clipboard);
+}
+
+/// 把菜单展示时的第 `index` 项定位到 `current` 列表里：
+/// 先找与 `shown[index]` 完全相等的下标；找不到再按「server 地址 + server_port + group」
+/// 都相同取第一个；`index` 越界或都没有时返回 `None`。
+/// 纯函数：菜单打开期间配置可能已变（如订阅更新完成），据此避免按死下标选错服务器。
+fn locate_menu_server(shown: &[Server], index: usize, current: &[Server]) -> Option<usize> {
+    let target = shown.get(index)?;
+    if let Some(pos) = current.iter().position(|s| s == target) {
+        return Some(pos);
+    }
+    current.iter().position(|s| {
+        s.server == target.server && s.server_port == target.server_port && s.group == target.group
+    })
 }
 
 /// 刷新菜单勾选/图标/tooltip/服务器子菜单（须在托盘线程调用）。
@@ -913,6 +952,17 @@ fn poll_traffic(state: &SharedTray) {
             .tray
             .set_icon(Some(tray.icons.get(mode, activity).clone()));
         tray.last_icon = next_icon;
+    }
+    // 系统切换深浅主题或 DPI 后环境变了：整批重建图标缓存，并立刻按当前
+    // 代理模式与流量状态重设一次托盘图标（每秒探测只读环境，不做图像合成）
+    let env = current_icon_env();
+    if env != tray.icon_env {
+        tray.icons = Icons::build(env);
+        tray.icon_env = env;
+        let _ = tray
+            .tray
+            .set_icon(Some(tray.icons.get(mode, activity).clone()));
+        tray.last_icon = (mode, activity);
     }
 }
 
@@ -1031,7 +1081,27 @@ fn handle_menu_event(state: &SharedTray, id: &str) {
         _ => {
             if let Some(index) = id.strip_prefix(ID_SERVER_PREFIX) {
                 if let Ok(index) = index.parse::<usize>() {
-                    app.send(Command::SelectServer(index));
+                    // 菜单打开期间配置可能已变（如订阅更新完成）：以菜单展示时的服务器
+                    // 为准，回当前列表按身份重新定位；定位不到只记日志，不发命令
+                    let shown = {
+                        let guard = state.lock().expect("tray lock");
+                        guard
+                            .as_ref()
+                            .and_then(|tray| tray.menu_servers.get(index).cloned())
+                    };
+                    let located = shown.and_then(|target| {
+                        locate_menu_server(
+                            std::slice::from_ref(&target),
+                            0,
+                            &app.snapshot().configs,
+                        )
+                    });
+                    match located {
+                        Some(i) => app.send(Command::SelectServer(i)),
+                        None => tracing::info!(
+                            "tray server menu item {index} no longer matches current servers; ignored"
+                        ),
+                    }
                 }
             } else if let Some(strategy) = id.strip_prefix(ID_STRATEGY_PREFIX) {
                 // 对应 AStrategyItem_Click：选中策略即放弃具体服务器（index == -1）
@@ -1293,5 +1363,25 @@ mod tests {
         let text = tooltip_text(&cfg);
         let third = text.lines().nth(2).expect("tooltip has a third line");
         assert_eq!(third, server_label(&cfg.configs[0]));
+    }
+
+    /// 服务器菜单按身份定位：列表被重排后返回目标的新下标；目标被移除后返回 None。
+    #[test]
+    fn locate_menu_server_finds_reordered_and_reports_missing() {
+        let a = Server {
+            server: "a.example.com".into(),
+            server_port: 8388,
+            ..Default::default()
+        };
+        let b = Server {
+            server: "b.example.com".into(),
+            server_port: 8389,
+            ..Default::default()
+        };
+        let shown = vec![a.clone(), b.clone()];
+        // 列表被重排（如订阅更新完成）：按身份找到目标的新下标
+        assert_eq!(locate_menu_server(&shown, 1, &[b.clone(), a.clone()]), Some(0));
+        // 目标已从列表移除：返回 None，不选别的服务器
+        assert_eq!(locate_menu_server(&shown, 1, std::slice::from_ref(&a)), None);
     }
 }

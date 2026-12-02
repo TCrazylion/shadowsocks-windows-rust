@@ -304,7 +304,10 @@ fn parse_sip002_url(ss_url: &str) -> Option<Server> {
     // 查询串 plugin 参数（忽略其他参数）
     if let Some(query) = url.query() {
         for pair in query.split('&') {
-            let (key, value) = pair.split_once('=')?;
+            // 不带 '=' 的参数（如裸 flag）直接跳过；插件参数本身解码失败仍拒绝整条链接
+            let Some((key, value)) = pair.split_once('=') else {
+                continue;
+            };
             if key == "plugin" {
                 let plugin = url_decode(value)?;
                 let mut parts = plugin.splitn(2, ';');
@@ -540,5 +543,15 @@ mod tests {
         let parsed = Server::parse_url(&url).unwrap();
         assert_eq!(parsed.password, "p@ss:word");
         assert!(parsed.warnLegacyUrl);
+    }
+
+    #[test]
+    fn query_param_without_equals_is_skipped() {
+        // 查询串里混进不带 '=' 的参数（裸 flag）不能让整条链接被拒
+        let parsed = Server::parse_url(
+            "ss://YmYtY2ZiOnRlc3Q@192.168.100.1:8888/?flag&plugin=obfs-local%3bobfs%3dhttp",
+        )
+        .unwrap();
+        assert_eq!(parsed.plugin, "obfs-local");
     }
 }

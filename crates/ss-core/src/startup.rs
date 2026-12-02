@@ -17,7 +17,7 @@ pub fn set_auto_start(exe_path: &Path, enable: bool) -> anyhow::Result<()> {
         let exe = exe_path
             .to_str()
             .ok_or_else(|| anyhow::anyhow!("exe path is not valid unicode"))?;
-        key.set_value(&name, &exe)?;
+        key.set_value(&name, &run_command(exe))?;
     } else {
         match key.delete_value(&name) {
             Ok(()) => {}
@@ -35,6 +35,11 @@ pub fn is_auto_start(exe_path: &Path) -> bool {
         return false;
     };
     key.get_value::<String, _>(run_value_name(exe_path)).is_ok()
+}
+
+/// Run 键写入的命令行：路径用双引号包起来，含空格的路径不会有歧义。
+fn run_command(exe: &str) -> String {
+    format!("\"{exe}\"")
 }
 
 fn run_value_name(exe_path: &Path) -> String {
@@ -86,6 +91,14 @@ mod tests {
         let n = run_value_name(Path::new("C:/a/ss.exe"));
         assert!(n.starts_with("ShadowsocksRust_0x"));
         assert_ne!(n, run_value_name(Path::new("C:/b/ss.exe")));
+    }
+
+    #[test]
+    fn run_command_quotes_the_path() {
+        assert_eq!(
+            run_command(r"C:\My App\ss-rust.exe"),
+            "\"C:\\My App\\ss-rust.exe\""
+        );
     }
 
     /// 守卫必须活到进程结束：它一被 drop，互斥就随之释放，第二个实例即可启动。

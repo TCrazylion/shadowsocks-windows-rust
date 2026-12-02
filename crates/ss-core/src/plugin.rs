@@ -327,7 +327,10 @@ fn expand_env_vars(input: &str, custom: &HashMap<String, String>) -> String {
     for (k, v) in custom {
         result = result.replace(&format!("%{k}%"), v);
     }
-    for (k, v) in std::env::vars() {
+    // vars_os + to_string_lossy：环境变量含非法 Unicode 时不能 panic（这个函数
+    // 跑在控制器的命令循环里，panic 会让整个循环停摆）
+    for (k, v) in std::env::vars_os() {
+        let (k, v) = (k.to_string_lossy(), v.to_string_lossy());
         let pattern = format!("%{k}%");
         if result.contains(&pattern) {
             result = result.replace(&pattern, &v);
@@ -378,5 +381,26 @@ mod tests {
                 "{plugin:?} must not resolve"
             );
         }
+    }
+
+    /// 环境变量含非法 Unicode（孤立代理项）时不能 panic：这个函数跑在控制器的
+    /// 命令循环里，panic 会让整个循环停摆。
+    #[cfg(windows)]
+    #[test]
+    fn env_var_with_invalid_utf8_does_not_panic() {
+        use std::os::windows::ffi::OsStringExt;
+        // 0xD800 是孤立代理项，不是合法 Unicode
+        let broken = std::ffi::OsString::from_wide(&[0xD800]);
+        std::env::set_var("SS_RUST_TEST_BROKEN_UTF8", broken);
+        // 断言失败也要把变量摘掉，不让坏环境变量留在测试进程里
+        struct RemoveVar(&'static str);
+        impl Drop for RemoveVar {
+            fn drop(&mut self) {
+                std::env::remove_var(self.0);
+            }
+        }
+        let _guard = RemoveVar("SS_RUST_TEST_BROKEN_UTF8");
+        let expanded = expand_env_vars("x%SS_RUST_TEST_BROKEN_UTF8%", &HashMap::new());
+        assert!(expanded.ends_with("x\u{FFFD}"), "got {expanded:?}");
     }
 }
