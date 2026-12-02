@@ -23,6 +23,7 @@ tray.edit_local_pac_file: Edit Local PAC File...
 tray.edit_user_rule_file: Edit User Rule File...
 tray.allow_lan: Allow other Devices to connect
 tray.auto_start: Start on Boot
+tray.associate_ss_links: "Associate ss:// Links"
 tray.show_logs: Show Logs...
 tray.verbose_logging: Verbose Logging
 tray.show_plugin_output: Show Plugin Output
@@ -79,6 +80,8 @@ dialog.error_title: Shadowsocks Error
 dialog.already_running_title: Shadowsocks is already running
 dialog.already_running_body: "Find Shadowsocks icon in your notify tray.\nIf you want to start multiple Shadowsocks, make a copy in another directory."
 dialog.import_title: Import URL from Clipboard
+dialog.import_url_title: Import Server
+dialog.import_url_confirm: "Import from URL: %{url} ?"
 dialog.import_failed: Failed to import. Please check if the link is valid.
 dialog.imported: "Imported %{count} server(s)"
 dialog.imported_legacy_suffix: ", %{count} of them from legacy ss:// links (support will be dropped in version 5, update them soon)"
@@ -142,6 +145,7 @@ error.plugin_not_found: "Cannot find the plugin program file \"%{plugin}\""
 error.plugin_address_empty: Plugin needs a server address
 error.sysproxy_failed: "Failed to set the system proxy: %{message}"
 error.save_failed: "Failed to save the config: %{message}"
+error.registry_update_failed: Failed to update registry
 error.invalid_address: Invalid server address
 error.invalid_port: Illegal port number format
 error.invalid_timeout: Illegal timeout format

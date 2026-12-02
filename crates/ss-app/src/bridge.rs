@@ -33,6 +33,10 @@ pub enum UiCommand {
     OpenLogWindow,
     /// 读取剪贴板并导入 ss:// 链接（剪贴板只能在 GPUI 主线程读）
     ImportFromClipboard,
+    /// 导入指定文本中的 ss:// 链接；`confirm` 为 true 时先弹确认框（外部 URL / IPC）
+    ImportText { text: String, confirm: bool },
+    /// 在应用窗口中展示一条错误提示（供托盘线程在注册表更新失败等场景复用）
+    ShowError(String),
     /// 把当前 PAC URL 复制到剪贴板
     CopyPacUrl,
     /// 编辑在线 PAC 地址；`enable_after`：保存成功后顺带切换到在线 PAC
@@ -153,7 +157,12 @@ pub fn model() -> Entity<AppModel> {
 ///
 /// `startup_error`：控制器启动服务时的错误。那时还没有事件订阅者，走事件会丢失，
 /// 由这里补展示。
-pub fn init(cx: &mut App, app: AppHandle, startup_error: Option<ss_core::controller::AppError>) {
+pub fn init(
+    cx: &mut App,
+    app: AppHandle,
+    startup_error: Option<ss_core::controller::AppError>,
+    initial_open_url: Option<String>,
+) {
     // 组件库的全局状态（主题、输入法、各类注册），必须先于任何 component 的调用
     gpui_kit::init(cx);
     // 托盘应用：关掉所有窗口也不退出，只在托盘菜单"退出"时调用 cx.quit()
@@ -194,6 +203,8 @@ pub fn init(cx: &mut App, app: AppHandle, startup_error: Option<ss_core::control
                     open_log_window(cx);
                 }
                 UiCommand::ImportFromClipboard => import_from_clipboard(cx),
+                UiCommand::ImportText { text, confirm } => import_text(cx, text, confirm),
+                UiCommand::ShowError(message) => show_error(cx, message),
                 UiCommand::CopyPacUrl => copy_pac_url(cx),
                 UiCommand::EditOnlinePacUrl { enable_after } => {
                     edit_online_pac_url(cx, enable_after)
@@ -216,6 +227,12 @@ pub fn init(cx: &mut App, app: AppHandle, startup_error: Option<ss_core::control
     }
     if let Some(error) = startup_error {
         show_error(cx, i18n::error_message(&error));
+    }
+    if let Some(url) = initial_open_url {
+        send(UiCommand::ImportText {
+            text: url,
+            confirm: true,
+        });
     }
 
     // 冒烟测试用：先制造一次配置变化（事件 → 托盘刷新），到点后走与托盘"退出"
@@ -494,7 +511,52 @@ fn import_from_clipboard(cx: &mut App) {
         }
         return;
     };
-    model().read(cx).app.send(Command::ImportServersFromText(text));
+    import_text(cx, text, false);
+}
+
+fn import_text(cx: &mut App, text: String, confirm: bool) {
+    if text.trim().is_empty() {
+        tracing::warn!("ignoring empty import text");
+        return;
+    }
+    let app = model().read(cx).app.clone();
+    if !confirm {
+        app.send(Command::ImportServersFromText(text));
+        return;
+    }
+    if let Some(handle) = open_config_window(cx) {
+        let _ = handle.update(cx, |_, window, cx| {
+            show_import_confirm_dialog(window, cx, app, text);
+        });
+    }
+}
+
+/// 在指定窗口上弹出"从 URL 导入服务器"确认框（生产路径与无头 UI 测试共用）。
+pub(crate) fn show_import_confirm_dialog(
+    window: &mut Window,
+    cx: &mut App,
+    app: AppHandle,
+    text: String,
+) {
+    let trimmed = text.trim().to_string();
+    if trimmed.is_empty() {
+        return;
+    }
+    let text_for_ok = text;
+    window.open_alert_dialog(cx, move |alert, _, _| {
+        let app = app.clone();
+        let text_for_ok = text_for_ok.clone();
+        alert
+            .confirm()
+            .title(t!("dialog.import_url_title").to_string())
+            .description(t!("dialog.import_url_confirm", url = trimmed).to_string())
+            .ok_text(t!("dialog.ok").to_string())
+            .cancel_text(t!("dialog.cancel").to_string())
+            .on_ok(move |_, _, _| {
+                app.send(Command::ImportServersFromText(text_for_ok.clone()));
+                true
+            })
+    });
 }
 
 fn copy_pac_url(cx: &mut App) {

@@ -14,6 +14,7 @@
 #![windows_subsystem = "windows"]
 
 mod bridge;
+mod cli;
 mod i18n;
 mod tray;
 mod windows;
@@ -21,6 +22,7 @@ mod windows;
 #[cfg(test)]
 mod ui_tests;
 
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use rust_i18n::t;
@@ -37,6 +39,8 @@ fn main() {
     // 语言要先于一切用户可见文案确定：托盘菜单、对话框都从它取文案
     let cfg = ss_core::config::GuiConfig::load(&dir);
     let language = i18n::init(&cfg.language);
+    let cli_args = cli::parse_args(std::env::args().skip(1));
+    let pipe_name = ss_core::ipc::pipe_name(&exe);
 
     // 单实例：守卫必须存活到进程结束——它一被 drop 互斥就随之释放
     // （此时日志还没初始化，检测失败的提示留到之后再用日志记下）
@@ -44,10 +48,19 @@ fn main() {
     let _instance = match ss_core::startup::acquire_single_instance(&exe) {
         Ok(Some(instance)) => Some(instance),
         Ok(None) => {
-            show_message(
-                &t!("dialog.already_running_title"),
-                &t!("dialog.already_running_body"),
-            );
+            if let Some(url) = cli_args.open_url {
+                // 第二实例携带 --open-url：转发给首实例后静默退出，不弹"已在运行"提示
+                let _ = ss_core::ipc::send_open_url_blocking(
+                    &pipe_name,
+                    &url,
+                    ss_core::ipc::CLIENT_TIMEOUT,
+                );
+            } else {
+                show_message(
+                    &t!("dialog.already_running_title"),
+                    &t!("dialog.already_running_body"),
+                );
+            }
             return;
         }
         // 检测失败时放行：宁可多开也不误杀
@@ -72,12 +85,41 @@ fn main() {
 
     let tray_thread = tray::spawn(app.clone());
     let cleanup_app = app.clone();
+    let initial_open_url = cli_args.open_url;
+    let rt_handle = runtime.handle().clone();
+    let ipc_guard: Arc<Mutex<Option<ss_core::ipc::IpcServerGuard>>> = Arc::new(Mutex::new(None));
+    let ipc_guard_for_run = ipc_guard.clone();
 
     gpui_kit::application()
         .with_assets(gpui_kit::assets::Assets)
-        .run(move |cx| bridge::init(cx, app, startup_error));
+        .run(move |cx| {
+            bridge::init(cx, app, startup_error, initial_open_url);
+            let _enter = rt_handle.enter();
+            match ss_core::ipc::spawn_server(pipe_name, |url| {
+                bridge::send(bridge::UiCommand::ImportText {
+                    text: url,
+                    confirm: true,
+                });
+            }) {
+                Ok(guard) => {
+                    *ipc_guard_for_run
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(guard);
+                }
+                Err(e) => {
+                    tracing::warn!("failed to start IPC server: {e:#}");
+                }
+            }
+        });
 
-    // GPUI 主循环已退出：拆掉托盘图标
+    // GPUI 主循环已退出：停止 IPC 监听并拆掉托盘图标
+    let taken_guard = ipc_guard
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .take();
+    if let Some(mut guard) = taken_guard {
+        guard.shutdown();
+    }
     tray::quit(tray_thread);
 
     // 正常退出走 托盘"退出" → Quit → QuitReady → cx.quit()，控制器此时已清理完毕。
