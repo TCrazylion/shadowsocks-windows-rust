@@ -44,6 +44,12 @@ pub struct LogWindow {
     wrap: bool,
     top_most: bool,
     scroll: VirtualListScrollHandle,
+    /// 是否自动跟随底部：只有用户手动滚离底部才置 false，尺寸变化不打断跟随
+    follow: bool,
+    /// 上一次观测到的滚动偏移，用来区分手动滚动与容器尺寸变化
+    last_offset: Pixels,
+    /// 程序主动滚到底后，需要在下一帧布局完成后同步 last_offset
+    sync_offset_after_frame: bool,
     traffic: TrafficView,
     _poll: Task<()>,
 }
@@ -76,24 +82,43 @@ impl LogWindow {
             wrap: prefs.wrapText,
             top_most: prefs.topMost,
             scroll: VirtualListScrollHandle::new(),
+            follow: true,
+            last_offset: px(0.),
+            sync_offset_after_frame: false,
             traffic: TrafficView::default(),
             _poll: poll,
         };
         this.apply_top_most(window);
         // 首帧布局完成后停到底部
-        cx.defer_in(window, |this, _, _| this.scroll_to_end());
+        cx.defer_in(window, |this, _, cx| {
+            this.scroll_to_end();
+            cx.notify();
+        });
         this
     }
 
-    /// 刷新流量快照并增量拉取新日志。拉取前位于底部才继续跟随。
+    /// 区分手动滚动与容器尺寸变化：停在底部则开启跟随；离开底部且偏移变化才视为手动滚动并暂停跟随；
+    /// 仅因面板或窗口尺寸变化导致暂时不在底部时，保持原跟随状态不变。
+    fn sync_follow(&mut self) {
+        let offset = self.scroll.base_handle().offset().y;
+        if self.at_bottom() {
+            self.follow = true;
+        } else if offset != self.last_offset {
+            self.follow = false;
+        }
+        self.last_offset = offset;
+    }
+
+    /// 刷新流量快照并增量拉取新日志。处于跟随状态时新日志自动滚到底。
     fn poll(&mut self, cx: &mut Context<Self>) {
+        self.sync_follow();
+
         let fresh_traffic = self.app.traffic.view(self.traffic.axis_max);
         if fresh_traffic != self.traffic {
             self.traffic = fresh_traffic;
             cx.notify();
         }
 
-        let at_bottom = self.at_bottom();
         let (fresh, seen) = self.buffer.lines_since(self.seen);
         self.seen = seen;
         if fresh.is_empty() {
@@ -102,7 +127,7 @@ impl LogWindow {
         self.lines.extend(fresh);
         let excess = self.lines.len().saturating_sub(MAX_LINES);
         self.lines.drain(..excess);
-        if at_bottom {
+        if self.follow {
             self.scroll_to_end();
         }
         cx.notify();
@@ -110,25 +135,36 @@ impl LogWindow {
 
     /// 两种模式各用各的滚动句柄：虚拟列表只消费自己的延迟滚动请求，
     /// 换行模式的普通容器则跟踪底层句柄。
-    fn scroll_to_end(&self) {
+    fn scroll_to_end(&mut self) {
+        self.sync_offset_after_frame = true;
         if self.wrap {
             self.scroll.base_handle().scroll_to_bottom();
-        } else {
-            self.scroll.scroll_to_bottom();
+        } else if let Some(last) = self.lines.len().checked_sub(1) {
+            // VirtualListScrollHandle::scroll_to_bottom 读的是上一帧缓存的旧 items_count，
+            // 新行尚未布局时会少滚；这里直接指向最新的最后一行。
+            self.scroll.scroll_to_item(last, ScrollStrategy::Bottom);
         }
     }
 
     fn at_bottom(&self) -> bool {
         let base = self.scroll.base_handle();
         let max = base.max_offset().y;
-        // 尚未布局时 max 为 0，视为在底部
-        max <= px(0.) || base.offset().y >= max - px(2.)
+        // 尚未布局时 max 为 0，视为在底部；GPUI 向下滚动时 offset.y 为负，底部在 -max
+        max <= px(0.) || base.offset().y <= -max + px(2.)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn scroll_state(&self) -> (Pixels, Pixels) {
+        let base = self.scroll.base_handle();
+        (base.offset().y, base.max_offset().y)
     }
 
     fn clear(&mut self, cx: &mut Context<Self>) {
         self.buffer.clear();
         self.lines.clear();
         self.seen = self.buffer.generation();
+        self.follow = true;
+        self.last_offset = px(0.);
         cx.notify();
     }
 
@@ -206,8 +242,16 @@ fn render_line(index: usize, entry: &LogEntry) -> impl IntoElement {
 }
 
 impl Render for LogWindow {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.sync_offset_after_frame {
+            self.sync_offset_after_frame = false;
+            cx.defer_in(window, |this, _, _| {
+                this.last_offset = this.scroll.base_handle().offset().y;
+            });
+        }
+
         let theme = cx.theme().clone();
+        let view = cx.entity();
 
         // 不换行：每行定高，用虚拟列表只构建可视区域
         let body: AnyElement = if !self.wrap {
@@ -215,6 +259,7 @@ impl Render for LogWindow {
             div()
                 .id("log-body")
                 .test_support()
+                .relative()
                 .size_full()
                 .min_h_0()
                 .child(
@@ -233,29 +278,38 @@ impl Render for LogWindow {
                     )
                     .track_scroll(&self.scroll),
                 )
+                .vertical_scrollbar(&self.scroll)
                 .into_any_element()
         } else {
-            // 换行：行高不定，退回普通滚动容器
+            // 换行：行高不定，退回普通滚动容器，并与不换行模式共用同一个滚动句柄和滚动条挂法
             div()
                 .id("log-wrapped")
                 .test_support()
+                .relative()
                 .size_full()
                 .min_h_0()
-                .track_scroll(self.scroll.as_ref())
-                .overflow_y_scrollbar()
                 .child(
-                    v_flex()
-                        .children(self.lines.iter().enumerate().map(|(index, entry)| {
-                            div()
-                                .id(("log-line", index))
-                                .px_2()
-                                .py(px(2.))
-                                .font_family(FONT)
-                                .text_size(px(12.))
-                                .text_color(level_color(entry.level))
-                                .child(format!("{} {}", entry.time, entry.message))
-                        })),
+                    div()
+                        .id("log-wrapped-scroll")
+                        .size_full()
+                        .overflow_y_scroll()
+                        .track_scroll(self.scroll.as_ref())
+                        .child(
+                            v_flex().w_full().children(self.lines.iter().enumerate().map(
+                                |(index, entry)| {
+                                    div()
+                                        .id(("log-line", index))
+                                        .px_2()
+                                        .py(px(2.))
+                                        .font_family(FONT)
+                                        .text_size(px(12.))
+                                        .text_color(level_color(entry.level))
+                                        .child(format!("{} {}", entry.time, entry.message))
+                                },
+                            )),
+                        ),
                 )
+                .vertical_scrollbar(&self.scroll)
                 .into_any_element()
         };
 
@@ -282,6 +336,15 @@ impl Render for LogWindow {
             .child(
                 div().flex_1().min_h_0().w_full().child(
                     v_resizable("log-split")
+                        .on_resize(move |_, _, cx| {
+                            view.update(cx, |this, cx| {
+                                this.sync_follow();
+                                if this.follow {
+                                    this.scroll_to_end();
+                                    cx.notify();
+                                }
+                            });
+                        })
                         .child(
                             resizable_panel()
                                 .size(px(225.))
@@ -322,7 +385,10 @@ impl LogWindow {
                     cx.listener(|this, checked: &bool, window, cx| {
                         this.wrap = *checked;
                         this.save_prefs(cx);
-                        cx.defer_in(window, |this, _, _| this.scroll_to_end());
+                        cx.defer_in(window, |this, _, cx| {
+                            this.scroll_to_end();
+                            cx.notify();
+                        });
                     }),
                 ),
             )

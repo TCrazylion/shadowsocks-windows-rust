@@ -637,6 +637,390 @@ fn log_window_splitter_can_be_dragged(cx: &mut TestAppContext) {
     .unwrap();
 }
 
+/// 不换行模式自动跟随：(1) 停在底部时新日志自动滚到底；(2) 向上滚到历史日志后新日志不拽回底部；
+/// (3) 滚回底部后新日志恢复跟随。
+#[gpui_kit::test]
+fn log_window_auto_follows_bottom_and_pauses_on_scroll_up(cx: &mut TestAppContext) {
+    let _serial = serial();
+    let dir = tempfile::tempdir().unwrap();
+    let (_runtime, app) = start_controller(dir.path());
+    cx.update(gpui_kit::init);
+
+    let (handle, view) = cx.update(|cx| {
+        let app = app.clone();
+        gpui_kit::open_window(
+            crate::bridge::log_window_options(),
+            cx,
+            |window, cx| cx.new(|cx| LogWindow::new(app.clone(), window, cx)),
+        )
+        .expect("open log window")
+    });
+
+    // 先清空启动残留行并完成初始帧布局
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.click("clear-logs", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    let emit_and_poll = |cx: &mut TestAppContext, range: std::ops::Range<usize>| {
+        for i in range {
+            tracing::info!("AUTO_FOLLOW_LINE_{i:03}");
+        }
+        cx.executor().advance_clock(Duration::from_millis(250));
+        cx.run_until_parked();
+        cx.update_window(handle, |_, window, cx| window.render_frame(cx))
+            .unwrap();
+    };
+    let scroll_state = |cx: &mut TestAppContext| cx.update(|cx| view.read(cx).scroll_state());
+
+    // (1) 停在底部，写入超过视口高度的日志后再追加一批，视图必须跟到最新底部
+    emit_and_poll(cx, 0..30);
+    let (offset1, max1) = scroll_state(cx);
+    assert!(
+        max1 > gpui_kit::px(0.) && offset1 <= -max1 + gpui_kit::px(2.),
+        "stage 1a: expected view at bottom after initial overflow, offset = {offset1:?}, max = {max1:?}"
+    );
+    emit_and_poll(cx, 30..40);
+    let (offset2, max2) = scroll_state(cx);
+    assert!(
+        max2 > max1 && offset2 <= -max2 + gpui_kit::px(2.),
+        "stage 1b: expected view at bottom to follow appended logs, offset = {offset2:?}, max = {max2:?} (prev max = {max1:?})"
+    );
+
+    // (2) 向上滚动到历史日志，再写入新日志，视图不得被拽回底部
+    cx.update_window(handle, |_, window, cx| {
+        window.scroll(
+            "log-body",
+            gpui_kit::ScrollDelta::Pixels(gpui_kit::point(gpui_kit::px(0.), gpui_kit::px(300.))),
+            cx,
+        );
+    })
+    .unwrap();
+    let (offset_up, max_up) = scroll_state(cx);
+    assert!(
+        offset_up > -max_up + gpui_kit::px(20.),
+        "stage 2a: scrolling up should move away from bottom, offset = {offset_up:?}, max = {max_up:?}"
+    );
+
+    emit_and_poll(cx, 40..50);
+    let (offset_after_append, max_after_append) = scroll_state(cx);
+    assert!(
+        max_after_append > max_up && offset_after_append == offset_up,
+        "stage 2b: new logs must not pull view back to bottom, offset = {offset_after_append:?} (expected {offset_up:?}), max = {max_after_append:?}"
+    );
+
+    // (3) 滚回底部，再写入新日志，视图必须恢复跟随
+    cx.update_window(handle, |_, window, cx| {
+        window.scroll(
+            "log-body",
+            gpui_kit::ScrollDelta::Pixels(gpui_kit::point(gpui_kit::px(0.), gpui_kit::px(-2000.))),
+            cx,
+        );
+    })
+    .unwrap();
+    let (offset_back, max_back) = scroll_state(cx);
+    assert!(
+        offset_back <= -max_back + gpui_kit::px(2.),
+        "stage 3a: scrolling down should reach bottom, offset = {offset_back:?}, max = {max_back:?}"
+    );
+
+    emit_and_poll(cx, 50..60);
+    let (offset_resumed, max_resumed) = scroll_state(cx);
+    assert!(
+        max_resumed > max_back && offset_resumed <= -max_resumed + gpui_kit::px(2.),
+        "stage 3b: auto-follow must resume after returning to bottom, offset = {offset_resumed:?}, max = {max_resumed:?} (prev max = {max_back:?})"
+    );
+}
+
+/// 不换行模式下日志正文存在可见的垂直滚动条，且与日志正文区域对齐并可交互。
+#[gpui_kit::test]
+fn log_window_non_wrap_mode_shows_scrollbar(cx: &mut TestAppContext) {
+    let _serial = serial();
+    let dir = tempfile::tempdir().unwrap();
+    let (_runtime, app) = start_controller(dir.path());
+    cx.update(gpui_kit::init);
+
+    let (handle, view) = cx.update(|cx| {
+        let app = app.clone();
+        gpui_kit::open_window(
+            crate::bridge::log_window_options(),
+            cx,
+            |window, cx| cx.new(|cx| LogWindow::new(app.clone(), window, cx)),
+        )
+        .expect("open log window")
+    });
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.click("clear-logs", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    for i in 0..40 {
+        tracing::info!("SCROLLBAR_LINE_{i:03}");
+    }
+    cx.executor().advance_clock(Duration::from_millis(250));
+    cx.run_until_parked();
+
+    let body_bounds = cx
+        .update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            assert_eq!(window.find("log-wrap").checked(), Some(false));
+            let body = window.find("log-body");
+            assert!(body.visible());
+            body.bounds()
+        })
+        .unwrap();
+
+    let (offset_before, max_before) = cx.update(|cx| view.read(cx).scroll_state());
+    assert!(max_before > gpui_kit::px(0.) && offset_before <= -max_before + gpui_kit::px(2.));
+
+    let mut visual = gpui_kit::VisualTestContext::from_window(handle, cx);
+    let overlay = visual.debug_bounds("scrollbar-overlay");
+    assert_eq!(
+        overlay,
+        Some(body_bounds),
+        "non-wrap log body must render a scrollbar overlay matching log-body bounds"
+    );
+
+    // 点击右侧滚动条轨道靠顶部位置，确认滚动条真正绑定了虚拟列表滚动句柄
+    cx.update_window(handle, |_, window, cx| {
+        window.click_at(
+            "log-body",
+            gpui_kit::point(body_bounds.size.width - gpui_kit::px(4.), gpui_kit::px(10.)),
+            cx,
+        );
+    })
+    .unwrap();
+    let (offset_after, _) = cx.update(|cx| view.read(cx).scroll_state());
+    assert!(
+        offset_after > offset_before + gpui_kit::px(100.),
+        "clicking near top of non-wrap scrollbar track should jump up, before = {offset_before:?}, after = {offset_after:?}"
+    );
+}
+
+/// 换行模式自动跟随：(1) 停在底部时新日志自动滚到底；(2) 向上滚动后新日志不拽回底部；
+/// (3) 滚回底部后新日志恢复跟随。
+#[gpui_kit::test]
+fn log_window_wrap_mode_auto_follows_bottom_and_pauses_on_scroll_up(cx: &mut TestAppContext) {
+    let _serial = serial();
+    let dir = tempfile::tempdir().unwrap();
+    let (_runtime, app) = start_controller(dir.path());
+    cx.update(gpui_kit::init);
+
+    let (handle, view) = cx.update(|cx| {
+        let app = app.clone();
+        gpui_kit::open_window(
+            crate::bridge::log_window_options(),
+            cx,
+            |window, cx| cx.new(|cx| LogWindow::new(app.clone(), window, cx)),
+        )
+        .expect("open log window")
+    });
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.click("log-wrap", cx);
+        window.click("clear-logs", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    let emit_and_poll = |cx: &mut TestAppContext, range: std::ops::Range<usize>| {
+        for i in range {
+            tracing::info!("WRAP_FOLLOW_LINE_{i:03}");
+        }
+        cx.executor().advance_clock(Duration::from_millis(250));
+        cx.run_until_parked();
+        cx.update_window(handle, |_, window, cx| window.render_frame(cx))
+            .unwrap();
+    };
+    let scroll_state = |cx: &mut TestAppContext| cx.update(|cx| view.read(cx).scroll_state());
+
+    // (1) 停在底部写入多行日志，视图必须跟到底部
+    emit_and_poll(cx, 0..30);
+    let (offset1, max1) = scroll_state(cx);
+    assert!(
+        max1 > gpui_kit::px(0.) && offset1 <= -max1 + gpui_kit::px(2.),
+        "wrap stage 1a: expected view at bottom, offset = {offset1:?}, max = {max1:?}"
+    );
+    emit_and_poll(cx, 30..40);
+    let (offset2, max2) = scroll_state(cx);
+    assert!(
+        max2 > max1 && offset2 <= -max2 + gpui_kit::px(2.),
+        "wrap stage 1b: expected view at bottom to follow appended logs, offset = {offset2:?}, max = {max2:?} (prev max = {max1:?})"
+    );
+
+    // (2) 向上滚动后写入新日志，视图不得被拽回底部
+    cx.update_window(handle, |_, window, cx| {
+        window.scroll(
+            "log-wrapped",
+            gpui_kit::ScrollDelta::Pixels(gpui_kit::point(gpui_kit::px(0.), gpui_kit::px(300.))),
+            cx,
+        );
+    })
+    .unwrap();
+    let (offset_up, max_up) = scroll_state(cx);
+    assert!(
+        offset_up > -max_up + gpui_kit::px(20.),
+        "wrap stage 2a: scrolling up should move away from bottom, offset = {offset_up:?}, max = {max_up:?}"
+    );
+
+    emit_and_poll(cx, 40..50);
+    let (offset_after_append, max_after_append) = scroll_state(cx);
+    assert!(
+        max_after_append > max_up && offset_after_append == offset_up,
+        "wrap stage 2b: new logs must not pull view back to bottom, offset = {offset_after_append:?} (expected {offset_up:?}), max = {max_after_append:?}"
+    );
+
+    // (3) 滚回底部后写入新日志，视图恢复跟随
+    cx.update_window(handle, |_, window, cx| {
+        window.scroll(
+            "log-wrapped",
+            gpui_kit::ScrollDelta::Pixels(gpui_kit::point(gpui_kit::px(0.), gpui_kit::px(-2000.))),
+            cx,
+        );
+    })
+    .unwrap();
+    let (offset_back, max_back) = scroll_state(cx);
+    assert!(
+        offset_back <= -max_back + gpui_kit::px(2.),
+        "wrap stage 3a: scrolling down should reach bottom, offset = {offset_back:?}, max = {max_back:?}"
+    );
+
+    emit_and_poll(cx, 50..60);
+    let (offset_resumed, max_resumed) = scroll_state(cx);
+    assert!(
+        max_resumed > max_back && offset_resumed <= -max_resumed + gpui_kit::px(2.),
+        "wrap stage 3b: auto-follow must resume after returning to bottom, offset = {offset_resumed:?}, max = {max_resumed:?} (prev max = {max_back:?})"
+    );
+}
+
+/// 只有手动向上滚动才取消跟随，拖分隔条改变日志面板高度不打断或误恢复跟随：
+/// (a) 停在底部拖矮日志面板后视图立刻仍在底部；(b) 接着写入新日志继续跟随；
+/// (c) 手动上滚后再拖分隔条，新日志不得把视图拽回底部。
+#[gpui_kit::test]
+fn log_window_resize_preserves_follow_state(cx: &mut TestAppContext) {
+    let _serial = serial();
+    let dir = tempfile::tempdir().unwrap();
+    let (_runtime, app) = start_controller(dir.path());
+    cx.update(gpui_kit::init);
+
+    let (handle, view) = cx.update(|cx| {
+        let app = app.clone();
+        gpui_kit::open_window(
+            crate::bridge::log_window_options(),
+            cx,
+            |window, cx| cx.new(|cx| LogWindow::new(app.clone(), window, cx)),
+        )
+        .expect("open log window")
+    });
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.click("clear-logs", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    let emit_and_poll = |cx: &mut TestAppContext, range: std::ops::Range<usize>| {
+        for i in range {
+            tracing::info!("RESIZE_FOLLOW_LINE_{i:03}");
+        }
+        cx.executor().advance_clock(Duration::from_millis(250));
+        cx.run_until_parked();
+        cx.update_window(handle, |_, window, cx| window.render_frame(cx))
+            .unwrap();
+    };
+    let scroll_state = |cx: &mut TestAppContext| cx.update(|cx| view.read(cx).scroll_state());
+
+    // 先停在底部并溢出视口
+    emit_and_poll(cx, 0..30);
+    let (offset_initial, max_initial) = scroll_state(cx);
+    assert!(
+        max_initial > gpui_kit::px(0.) && offset_initial <= -max_initial + gpui_kit::px(2.),
+        "initial view must be at bottom, offset = {offset_initial:?}, max = {max_initial:?}"
+    );
+
+    // (a) 把分隔条往上拖，让日志面板变矮，视图必须立刻仍在底部
+    let body_height_before = cx
+        .update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            let h = window.find("log-body").bounds().size.height;
+            let handle_center = window.find(("resizable-handle", 0usize)).bounds().center();
+            window.drag(
+                handle_center,
+                gpui_kit::point(handle_center.x, gpui_kit::px(0.)),
+                cx,
+            );
+            h
+        })
+        .unwrap();
+    cx.run_until_parked();
+    let body_height_after = cx
+        .update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            window.find("log-body").bounds().size.height
+        })
+        .unwrap();
+    let (offset_resized, max_resized) = scroll_state(cx);
+    assert!(
+        body_height_after < body_height_before && max_resized > max_initial,
+        "dragging splitter up should shrink log body and grow max_offset, height: {body_height_before:?} -> {body_height_after:?}, max: {max_initial:?} -> {max_resized:?}"
+    );
+    assert!(
+        offset_resized <= -max_resized + gpui_kit::px(2.),
+        "(a) view must stay pinned at bottom immediately after shrinking panel, offset = {offset_resized:?}, max = {max_resized:?}"
+    );
+
+    // (b) 接着写入新日志，必须继续跟随
+    emit_and_poll(cx, 30..40);
+    let (offset_followed, max_followed) = scroll_state(cx);
+    assert!(
+        max_followed > max_resized && offset_followed <= -max_followed + gpui_kit::px(2.),
+        "(b) new logs after resize must keep auto-following, offset = {offset_followed:?}, max = {max_followed:?}"
+    );
+
+    // (c) 手动向上滚动到历史，再拖一次分隔条，写入新日志不得把视图拽回底部
+    cx.update_window(handle, |_, window, cx| {
+        window.scroll(
+            "log-body",
+            gpui_kit::ScrollDelta::Pixels(gpui_kit::point(gpui_kit::px(0.), gpui_kit::px(300.))),
+            cx,
+        );
+    })
+    .unwrap();
+    let (offset_up, max_up) = scroll_state(cx);
+    assert!(
+        offset_up > -max_up + gpui_kit::px(20.),
+        "manual scroll up must leave bottom, offset = {offset_up:?}, max = {max_up:?}"
+    );
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        let handle_center = window.find(("resizable-handle", 0usize)).bounds().center();
+        window.drag(
+            handle_center,
+            gpui_kit::point(handle_center.x, handle_center.y + gpui_kit::px(80.)),
+            cx,
+        );
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| window.render_frame(cx))
+        .unwrap();
+
+    emit_and_poll(cx, 40..50);
+    let (offset_after_append, max_after_append) = scroll_state(cx);
+    assert!(
+        offset_after_append == offset_up && offset_after_append > -max_after_append + gpui_kit::px(20.),
+        "(c) resizing after manual scroll-up must not resume auto-follow, offset = {offset_after_append:?} (expected {offset_up:?}), max = {max_after_append:?}"
+    );
+}
+
 #[gpui_kit::test]
 fn setup_window_opens_on_first_run_or_without_a_server(_: &mut TestAppContext) {
     use crate::bridge::needs_setup_window;
