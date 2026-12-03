@@ -7517,6 +7517,7 @@ version = "1.25.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e2065b026dbe4f47048eca384adf07f693bf901050d80abd3adb7b2422709b2d"
 dependencies = [
+ "aes 0.9.4",
  "arc-swap",
  "base64 0.23.1",
  "blake3",
@@ -7528,9 +7529,11 @@ dependencies = [
  "hickory-resolver",
  "libc",
  "log",
+ "lru_time_cache",
  "notify",
  "percent-encoding",
  "pin-project",
+ "rand 0.10.4",
  "sealed",
  "sendfd",
  "serde",
@@ -7558,6 +7561,8 @@ dependencies = [
  "aes-gcm",
  "aes-gcm-siv",
  "aws-lc-rs",
+ "blake3",
+ "bytes",
  "ccm",
  "cfg-if",
  "chacha20poly1305",

@@ -14,12 +14,14 @@ repository = "https://github.com/TCrazylion/shadowsocks-windows-rust"
 #   local-socks4 ：同一端口识别 SOCKS4
 #   local-http-rustls：出站代理链路走 https 时所需的 TLS；M2 的"转发代理"会用到
 # aead-cipher-extra：xchacha20-ietf-poly1305（C# 版经由 libsodium 支持的同款算法）
-shadowsocks = { version = "1.25", features = ["aead-cipher-extra"] }
+#   aead-cipher-2022-extra ：上游 README「AEAD 2022 Ciphers」的全部四个算法（2022-blake3-chacha8-poly1305 只在这个 extra 开关里提供）；服务端分支按这些开关条件编译，两个依赖都要开
+shadowsocks = { version = "1.25", features = ["aead-cipher-extra", "aead-cipher-2022-extra"] }
 shadowsocks-service = { version = "1.25", features = [
     "local",
     "local-http",
     "local-http-rustls",
     "local-socks4",
+    "aead-cipher-2022-extra",
 ] }
 
 # Async runtime & channels

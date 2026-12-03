@@ -29,9 +29,16 @@ use crate::strategy::{
 };
 
 /// 引擎实际支持的加密方法列表（供 GUI 下拉框与校验使用）。
+/// 分组与上游 shadowsocks-rust README「Supported Ciphers」一致（AEAD 2022、AEAD、Stream），
+/// 上游标为 Deprecated 的流加密不开启。`plain` 与 `none` 是同一算法，只列 `plain`；
+/// `xchacha20-ietf-poly1305` 上游 README 未列，为兼容已有配置保留。
 /// 与 C# 版的差异：引擎（shadowsocks-crypto）不支持 `aes-192-gcm`
 /// （该算法从未进入 Shadowsocks 官方规范），此处不列出。
 pub const SUPPORTED_METHODS: &[&str] = &[
+    "2022-blake3-aes-128-gcm",
+    "2022-blake3-aes-256-gcm",
+    "2022-blake3-chacha20-poly1305",
+    "2022-blake3-chacha8-poly1305",
     "aes-128-gcm",
     "aes-256-gcm",
     "chacha20-ietf-poly1305",
@@ -41,6 +48,11 @@ pub const SUPPORTED_METHODS: &[&str] = &[
 
 pub fn is_supported_method(method: &str) -> bool {
     method.trim().parse::<CipherKind>().is_ok()
+}
+
+/// `none` 与 `plain` 是同一算法，下拉框合并显示为 `plain` 一项。
+pub fn normalize_method(method: &str) -> &str {
+    if method == "none" { "plain" } else { method }
 }
 
 /// 引擎启动失败原因（对应 C# `Reload()` catch 块里对 SocketException 的翻译）。
@@ -639,12 +651,18 @@ mod tests {
     }
 
     #[test]
-    fn supported_methods_match_csharp_set() {
+    fn supported_methods_match_upstream_list() {
         for m in SUPPORTED_METHODS {
             assert!(is_supported_method(m), "{m} should be supported");
         }
         assert!(!is_supported_method("rc4-md5"));
         assert!(!is_supported_method("bf-cfb"));
+        assert!(is_supported_method("none"));
+    }
+
+    #[test]
+    fn none_is_shown_as_plain() {
+        assert_eq!(normalize_method("none"), "plain");
     }
 
     #[test]

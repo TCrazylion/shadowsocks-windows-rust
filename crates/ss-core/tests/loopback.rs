@@ -8,7 +8,10 @@ mod common;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::time::Duration;
 
+use base64::engine::general_purpose::STANDARD;
+use base64::Engine;
 use common::PASSWORD;
+use shadowsocks::crypto::CipherKind;
 use ss_core::config::{GuiConfig, Server};
 use ss_core::ssengine::{EngineStartError, SsEngine, SUPPORTED_METHODS, system_ipv6_available};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -52,11 +55,24 @@ fn client_config(server: SocketAddr, method: &str, local_port: u16) -> GuiConfig
     }
 }
 
+/// AEAD-2022 算法要求密码是与密钥等长的标准 Base64（带 `=` 填充），
+/// 其余算法沿用 [`PASSWORD`]。
+fn password_for_method(method: &str) -> String {
+    if !method.starts_with("2022-") {
+        return PASSWORD.to_string();
+    }
+    let key_len = method.parse::<CipherKind>().unwrap().key_len();
+    let key = vec![0xA5u8; key_len];
+    STANDARD.encode(key)
+}
+
 async fn start_loopback(method: &str) -> Loopback {
+    let password = password_for_method(method);
     let (tcp_origin, udp_origin) = common::start_origin().await;
-    let server = common::start_ss_server(method).await;
+    let server = common::start_ss_server_with_password(method, &password).await;
     let local_port = free_port().await;
-    let cfg = client_config(server, method, local_port);
+    let mut cfg = client_config(server, method, local_port);
+    cfg.configs[0].password = password;
     let engine = SsEngine::start(&cfg, None).await.unwrap();
     let proxy: SocketAddr = format!("127.0.0.1:{local_port}").parse().unwrap();
     common::wait_port(proxy).await;
@@ -71,10 +87,12 @@ async fn start_loopback(method: &str) -> Loopback {
 
 /// 同 [`start_loopback`]，但 `isIPv6Enabled: true`、代理地址取 `[::1]`。
 async fn start_loopback_v6(method: &str) -> Loopback {
+    let password = password_for_method(method);
     let (tcp_origin, udp_origin) = common::start_origin().await;
-    let server = common::start_ss_server(method).await;
+    let server = common::start_ss_server_with_password(method, &password).await;
     let local_port = free_port().await;
     let mut cfg = client_config(server, method, local_port);
+    cfg.configs[0].password = password;
     cfg.isIPv6Enabled = true;
     let engine = SsEngine::start(&cfg, None).await.unwrap();
     let proxy: SocketAddr = format!("[::1]:{local_port}").parse().unwrap();

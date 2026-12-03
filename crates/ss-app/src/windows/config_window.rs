@@ -28,7 +28,7 @@ use ss_core::config::{
     self, ConfigError, GuiConfig, Server, MAX_SERVER_TIMEOUT_SEC, SERVER_DEFAULT_METHOD,
 };
 use ss_core::controller::{AppHandle, Command};
-use ss_core::ssengine::{SUPPORTED_METHODS, is_supported_method};
+use ss_core::ssengine::{SUPPORTED_METHODS, is_supported_method, normalize_method};
 
 /// 表单校验失败原因（对应 C# `Check*TextBox` 的提示文案）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -215,10 +215,11 @@ impl ConfigWindow {
         let local_port = text_input(&cfg.localPort.to_string(), window, cx);
 
         let mut methods: Vec<String> = SUPPORTED_METHODS.iter().map(|m| m.to_string()).collect();
-        let method_index = match methods.iter().position(|m| m == &initial.method) {
+        let initial_method = normalize_method(&initial.method).to_string();
+        let method_index = match methods.iter().position(|m| m == &initial_method) {
             Some(index) => index,
-            None if is_supported_method(&initial.method) => {
-                methods.push(initial.method.clone());
+            None if is_supported_method(&initial_method) => {
+                methods.push(initial_method.clone());
                 methods.len() - 1
             }
             None => default_method_index(&methods),
@@ -383,10 +384,11 @@ impl ConfigWindow {
         // 加密下拉：引擎支持但不在常用列表里的方法补进去；
         // 不受支持的按 C# 的做法用默认方法代替
         let mut methods: Vec<String> = SUPPORTED_METHODS.iter().map(|m| m.to_string()).collect();
-        let index = match methods.iter().position(|m| m == &server.method) {
+        let server_method = normalize_method(&server.method).to_string();
+        let index = match methods.iter().position(|m| m == &server_method) {
             Some(index) => index,
-            None if is_supported_method(&server.method) => {
-                methods.push(server.method.clone());
+            None if is_supported_method(&server_method) => {
+                methods.push(server_method.clone());
                 methods.len() - 1
             }
             None => {

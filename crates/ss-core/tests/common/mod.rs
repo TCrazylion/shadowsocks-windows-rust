@@ -64,10 +64,16 @@ pub async fn start_origin() -> (SocketAddr, SocketAddr) {
 
 /// 进程内的 shadowsocks 服务端。端口传 0 表示任选空闲端口。
 pub async fn start_ss_server_on(port: u16, method: &str) -> SocketAddr {
+    start_ss_server_with_password_on(port, method, PASSWORD).await
+}
+
+/// 同 [`start_ss_server_on`]，但用调用方给的密码
+/// （AEAD-2022 算法要求密码为与密钥等长的标准 Base64）。
+pub async fn start_ss_server_with_password_on(port: u16, method: &str, password: &str) -> SocketAddr {
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, port)).await.unwrap();
     let addr = listener.local_addr().unwrap();
     drop(listener);
-    let server = ServerConfig::new(addr, PASSWORD, method.parse().unwrap()).unwrap();
+    let server = ServerConfig::new(addr, password, method.parse().unwrap()).unwrap();
     let mut config = SsConfig::new(ConfigType::Server);
     config.server.push(ServerInstanceConfig::with_server_config(server));
     tokio::spawn(async move {
@@ -81,6 +87,11 @@ pub async fn start_ss_server_on(port: u16, method: &str) -> SocketAddr {
 
 pub async fn start_ss_server(method: &str) -> SocketAddr {
     start_ss_server_on(0, method).await
+}
+
+/// 同 [`start_ss_server`]，但用调用方给的密码。
+pub async fn start_ss_server_with_password(method: &str, password: &str) -> SocketAddr {
+    start_ss_server_with_password_on(0, method, password).await
 }
 
 /// 读到 SOCKS5 应答的绑定地址末尾。
