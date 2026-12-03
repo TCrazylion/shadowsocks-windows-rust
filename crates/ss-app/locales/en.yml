@@ -82,6 +82,8 @@ log.wrap_text: Wrap Text
 log.top_most: Top Most
 log.open_location: Open in Explorer
 log.line_count: "%{count} lines"
+log.inbound: Inbound
+log.outbound: Outbound
 
 # ---- 对话框 ----
 dialog.app_name: Shadowsocks

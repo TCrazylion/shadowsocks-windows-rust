@@ -474,6 +474,115 @@ fn log_window_shows_new_lines_and_persists_preferences(cx: &mut TestAppContext) 
     assert!(GuiConfig::load(dir.path()).logViewer.wrapText);
 }
 
+/// 标题栏显示累计收发字节：喂一次采样并推进 200ms 轮询时钟后，
+/// 不发任何新日志行，标题也要刷新（刷新由定时器驱动，不由日志驱动）。
+/// 采样入参是 `(tx, rx)`：inbound 取 rx、outbound 取 tx。
+#[gpui_kit::test]
+fn log_window_title_shows_totals_and_refreshes_without_new_logs(cx: &mut TestAppContext) {
+    use ss_core::traffic::format_bytes;
+
+    let _serial = serial();
+    let dir = tempfile::tempdir().unwrap();
+    let (_runtime, app) = start_controller(dir.path());
+    cx.update(gpui_kit::init);
+
+    let (handle, _view) = cx.update(|cx| {
+        let app = app.clone();
+        gpui_kit::open_window(
+            crate::bridge::log_window_options(),
+            cx,
+            |window, cx| cx.new(|cx| LogWindow::new(app.clone(), window, cx)),
+        )
+        .expect("open log window")
+    });
+
+    app.traffic.sample(Some((329_898_119, 1_572_864)));
+    // 窗口用 GPUI 定时器轮询流量快照：推进时钟并跑完待执行的任务
+    cx.executor().advance_clock(Duration::from_millis(250));
+    cx.run_until_parked();
+
+    let expected = format!(
+        "{} [in: {}, out: {}]",
+        rust_i18n::t!("log.title"),
+        format_bytes(1_572_864),
+        format_bytes(329_898_119),
+    );
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        let texts = gpui_kit::base::test_support::texts(window);
+        let title = texts
+            .iter()
+            .find(|t| t.path().iter().any(|id| format!("{id:?}").contains("log-title")))
+            .unwrap_or_else(|| panic!("no text under log-title; texts = {texts:?}"));
+        assert_eq!(title.text(), expected.as_str());
+    })
+    .unwrap();
+}
+
+/// 图表在日志正文下方：图表高 120px 且可见；正文可见、有高度、底边不高于图表顶边。
+#[gpui_kit::test]
+fn log_window_chart_sits_below_the_log_body(cx: &mut TestAppContext) {
+    let _serial = serial();
+    let dir = tempfile::tempdir().unwrap();
+    let (_runtime, app) = start_controller(dir.path());
+    cx.update(gpui_kit::init);
+
+    let (handle, _view) = cx.update(|cx| {
+        let app = app.clone();
+        gpui_kit::open_window(
+            crate::bridge::log_window_options(),
+            cx,
+            |window, cx| cx.new(|cx| LogWindow::new(app.clone(), window, cx)),
+        )
+        .expect("open log window")
+    });
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        let body = window.find("log-body");
+        let chart = window.find("traffic-chart");
+        assert!(chart.visible() && chart.bounds().size.height == gpui_kit::px(120.));
+        assert!(body.visible() && body.bounds().size.height > gpui_kit::px(0.));
+        assert!(body.bounds().bottom() <= chart.bounds().origin.y);
+    })
+    .unwrap();
+}
+
+/// 最小窗口（600×360，`log_window_options` 的最小尺寸）下布局仍成立：
+/// 图表高 120px、正文可见有高度、四个工具栏控件都可见。
+#[gpui_kit::test]
+fn log_window_layout_holds_at_the_minimum_size(cx: &mut TestAppContext) {
+    let _serial = serial();
+    let dir = tempfile::tempdir().unwrap();
+    let (_runtime, app) = start_controller(dir.path());
+    cx.update(gpui_kit::init);
+
+    let mut options = crate::bridge::log_window_options();
+    options.window_bounds = Some(gpui_kit::WindowBounds::Windowed(gpui_kit::Bounds::new(
+        gpui_kit::point(gpui_kit::px(0.), gpui_kit::px(0.)),
+        gpui_kit::size(gpui_kit::px(600.), gpui_kit::px(360.)),
+    )));
+    let (handle, _view) = cx.update(|cx| {
+        let app = app.clone();
+        gpui_kit::open_window(options, cx, |window, cx| {
+            cx.new(|cx| LogWindow::new(app.clone(), window, cx))
+        })
+        .expect("open log window")
+    });
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        let body = window.find("log-body");
+        let chart = window.find("traffic-chart");
+        assert!(chart.visible() && chart.bounds().size.height == gpui_kit::px(120.));
+        assert!(body.visible() && body.bounds().size.height > gpui_kit::px(0.));
+        for id in ["clear-logs", "log-wrap", "log-top-most", "open-log-location"] {
+            assert!(window.find(id).visible(), "{id} must stay visible at 600x360");
+        }
+    })
+    .unwrap();
+}
+
 #[gpui_kit::test]
 fn setup_window_opens_on_first_run_or_without_a_server(_: &mut TestAppContext) {
     use crate::bridge::needs_setup_window;
@@ -592,6 +701,7 @@ fn windows_render_in_every_language(cx: &mut TestAppContext) {
     rust_i18n::set_locale("en");
 }
 
+
 /// "编辑在线 PAC 网址"：地址不合法时对话框保持打开、什么也不保存；合法时经控制器保存，
 /// 并按需切换到在线 PAC（对应 C# 选"在线 PAC"而地址为空时先弹输入框）。
 #[gpui_kit::test]
@@ -669,7 +779,8 @@ fn switching_between_local_and_online_pac_is_persisted(cx: &mut TestAppContext) 
 
 #[test]
 fn online_config_bytes_and_expiry_are_human_readable() {
-    use crate::windows::online_config_window::{format_bytes, format_expiry};
+    use crate::windows::online_config_window::format_expiry;
+    use ss_core::traffic::format_bytes;
 
     assert_eq!(format_bytes(0), "0 B");
     assert_eq!(format_bytes(1023), "1023 B");

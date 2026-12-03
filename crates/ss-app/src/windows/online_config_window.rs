@@ -19,6 +19,7 @@ use gpui_kit::*;
 use rust_i18n::t;
 
 use ss_core::controller::{AppHandle, Command, OnlineSource, SourceStatus};
+use ss_core::traffic::format_bytes;
 
 use crate::bridge::AppModel;
 use crate::i18n::online_config_error_message;
@@ -26,22 +27,6 @@ use crate::i18n::online_config_error_message;
 /// 列表行与输入框的控件 id 前缀（无头测试用）。
 pub const ROW_ID: &str = "source-row";
 pub const INPUT_ID: &str = "online-url";
-
-/// 字节数 → 人可读的近似值（1.2 GB）。
-pub fn format_bytes(bytes: u64) -> String {
-    const UNITS: [&str; 5] = ["B", "KB", "MB", "GB", "TB"];
-    let mut value = bytes as f64;
-    let mut unit = 0;
-    while value >= 1024.0 && unit + 1 < UNITS.len() {
-        value /= 1024.0;
-        unit += 1;
-    }
-    if unit == 0 {
-        format!("{bytes} B")
-    } else {
-        format!("{value:.1} {}", UNITS[unit])
-    }
-}
 
 /// 到期时间（unix 秒）→ 本地日期。
 pub fn format_expiry(secs: i64) -> Option<String> {

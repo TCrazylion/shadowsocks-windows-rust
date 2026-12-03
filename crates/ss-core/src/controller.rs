@@ -23,6 +23,7 @@ use crate::ssengine::{BalancingScheduleOptions, EngineStartError, ServerEndpoint
 use crate::strategy::LoadStrategy;
 use crate::subscription::{self, ParseError, Usage};
 use crate::sysproxy::SystemProxyManager;
+use crate::traffic::TrafficMeter;
 use crate::update::{self, Release, UpdateCheck, UpdateCheckError};
 
 /// 启动后延迟多久自动更新全部订阅来源（对应 C# 的 10 秒）。
@@ -212,6 +213,8 @@ pub struct AppHandle {
     /// 控制器已开始退出：延迟任务（启动后的自动更新）据此作废
     quitting: Arc<AtomicBool>,
     pub log_buffer: Arc<LogBuffer>,
+    /// 流量采样器（托盘每秒采样，托盘箭头与日志窗口图表共用）
+    pub traffic: Arc<TrafficMeter>,
 }
 
 impl AppHandle {
@@ -346,6 +349,7 @@ impl CoreController {
             online_sources: Arc::new(RwLock::new(Vec::new())),
             quitting: Arc::new(AtomicBool::new(false)),
             log_buffer,
+            traffic: Arc::new(TrafficMeter::default()),
         };
 
         let pac_secret = pac::generate_secret();

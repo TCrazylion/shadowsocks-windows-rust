@@ -1,6 +1,7 @@
 //! 日志窗口（对应 C# `View/LogForm.cs`）。
 //!
 //! 黑底白字、等宽字体；工具栏：清空日志 / 自动换行 / 置顶 / 在资源管理器中打开。
+//! 标题栏显示累计收发字节，日志正文下方附最近 60 秒上下行速率图表。
 //! 内容来自 ss-core 的内存环形缓冲，由轮询增量拉取（对应 C# 每 100ms 读日志文件）。
 //! 窗口停留在底部时自动跟随新日志；用户向上滚动后停止跟随，滚回底部即恢复。
 
@@ -12,6 +13,7 @@ use gpui_kit::base::v_virtual_list;
 use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::checkbox::Checkbox;
+use gpui_kit::component::label::Label;
 use gpui_kit::component::scroll::ScrollableElement;
 use gpui_kit::component::{ActiveTheme, Sizable, TitleBar, VirtualListScrollHandle};
 use gpui_kit::prelude::*;
@@ -22,6 +24,9 @@ use tracing::Level;
 use ss_core::config::LogViewerConfig;
 use ss_core::controller::{AppHandle, Command};
 use ss_core::logging::{LogBuffer, LogEntry};
+use ss_core::traffic::{TrafficView, format_bytes};
+
+use crate::windows::traffic_chart::traffic_chart;
 
 /// 等宽字体下每行固定高度，虚拟列表按此预设计算
 const LINE_HEIGHT: Pixels = px(20.);
@@ -38,6 +43,7 @@ pub struct LogWindow {
     wrap: bool,
     top_most: bool,
     scroll: VirtualListScrollHandle,
+    traffic: TrafficView,
     _poll: Task<()>,
 }
 
@@ -69,6 +75,7 @@ impl LogWindow {
             wrap: prefs.wrapText,
             top_most: prefs.topMost,
             scroll: VirtualListScrollHandle::new(),
+            traffic: TrafficView::default(),
             _poll: poll,
         };
         this.apply_top_most(window);
@@ -77,8 +84,14 @@ impl LogWindow {
         this
     }
 
-    /// 增量拉取新日志。拉取前位于底部才继续跟随。
+    /// 刷新流量快照并增量拉取新日志。拉取前位于底部才继续跟随。
     fn poll(&mut self, cx: &mut Context<Self>) {
+        let fresh_traffic = self.app.traffic.view(self.traffic.axis_max);
+        if fresh_traffic != self.traffic {
+            self.traffic = fresh_traffic;
+            cx.notify();
+        }
+
         let at_bottom = self.at_bottom();
         let (fresh, seen) = self.buffer.lines_since(self.seen);
         self.seen = seen;
@@ -200,6 +213,7 @@ impl Render for LogWindow {
             let sizes = Rc::new(vec![size(px(1.), LINE_HEIGHT); self.lines.len()]);
             div()
                 .id("log-body")
+                .test_support()
                 .flex_1()
                 .min_h_0()
                 .child(
@@ -223,6 +237,7 @@ impl Render for LogWindow {
             // 换行：行高不定，退回普通滚动容器
             div()
                 .id("log-wrapped")
+                .test_support()
                 .flex_1()
                 .min_h_0()
                 .track_scroll(self.scroll.as_ref())
@@ -243,19 +258,28 @@ impl Render for LogWindow {
                 .into_any_element()
         };
 
+        let totals = self.traffic.totals;
+        let title = format!(
+            "{} [in: {}, out: {}]",
+            t!("log.title"),
+            format_bytes(totals.inbound),
+            format_bytes(totals.outbound)
+        );
+
         v_flex()
             .size_full()
             .bg(rgb(0x000000))
             .child(
                 TitleBar::new().child(
-                    div()
+                    Label::new(title)
+                        .id("log-title")
                         .text_color(theme.foreground)
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .child(t!("log.title")),
+                        .font_weight(FontWeight::SEMIBOLD),
                 ),
             )
             .child(self.render_toolbar(cx))
             .child(body)
+            .child(traffic_chart(&self.traffic, cx))
     }
 }
 

@@ -7,8 +7,8 @@
 //! "信号窗口"，而不是 `PostThreadMessage`：线程消息会被弹出菜单的模态循环取走并丢弃，
 //! 菜单打开期间到达的信号就会丢失；投递到窗口的消息照常分发到窗口过程。
 //!
-//! 流量箭头（ss32In / ss32Out 叠加）通过 1 秒定时器轮询 `AppHandle::flow_totals()`
-//! 计算差值驱动，图标按系统托盘小图标真实 DPI 缩放并预生成缓存。
+//! 流量箭头（ss32In / ss32Out 叠加）通过 1 秒定时器调用 `AppHandle::traffic`
+//! 采样驱动，与日志窗口图表共用同一份采样；图标按系统托盘小图标真实 DPI 缩放并预生成缓存。
 
 use std::cell::RefCell;
 use std::collections::VecDeque;
@@ -22,6 +22,7 @@ use rust_i18n::t;
 use ss_core::config::{GuiConfig, HotkeyConfig, Server};
 use ss_core::controller::{AppHandle, Command};
 use ss_core::hotkey::HotkeyAction;
+use ss_core::traffic::Traffic;
 use tray_icon::menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem, Submenu};
 use tray_icon::{MouseButton, TrayIcon, TrayIconBuilder, TrayIconEvent};
 
@@ -287,6 +288,17 @@ enum TrafficActivity {
     Both,
 }
 
+impl TrafficActivity {
+    fn from_delta(delta: Traffic) -> Self {
+        match (delta.inbound > 0, delta.outbound > 0) {
+            (false, false) => Self::Idle,
+            (true, false) => Self::In,
+            (false, true) => Self::Out,
+            (true, true) => Self::Both,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ProxyIconMode {
     Disabled,
@@ -302,36 +314,6 @@ impl ProxyIconMode {
             Self::Global
         } else {
             Self::Pac
-        }
-    }
-}
-
-/// 纯逻辑流量差值追踪器：将引擎累计 `(tx, rx)` 转为四态活动指示。
-#[derive(Debug, Default)]
-struct TrafficTracker {
-    prev: Option<(u64, u64)>,
-}
-
-impl TrafficTracker {
-    fn sample(&mut self, totals: Option<(u64, u64)>) -> TrafficActivity {
-        let Some((tx, rx)) = totals else {
-            self.prev = None;
-            return TrafficActivity::Idle;
-        };
-        let Some((prev_tx, prev_rx)) = self.prev else {
-            self.prev = Some((tx, rx));
-            return TrafficActivity::Idle;
-        };
-        self.prev = Some((tx, rx));
-        // 引擎重启后计数归零或回退：重设基准，严禁无符号下溢或误闪
-        if tx < prev_tx || rx < prev_rx {
-            return TrafficActivity::Idle;
-        }
-        match (rx > prev_rx, tx > prev_tx) {
-            (false, false) => TrafficActivity::Idle,
-            (true, false) => TrafficActivity::In,
-            (false, true) => TrafficActivity::Out,
-            (true, true) => TrafficActivity::Both,
         }
     }
 }
@@ -529,7 +511,6 @@ struct TrayState {
     icon_env: IconEnv,
     /// 服务器子菜单展示时所用的服务器列表；点击按身份回当前列表里重新定位
     menu_servers: Vec<Server>,
-    traffic: TrafficTracker,
     last_activity: TrafficActivity,
     last_icon: (ProxyIconMode, TrafficActivity),
 }
@@ -798,7 +779,6 @@ fn run_tray(app: AppHandle) {
         icons,
         icon_env,
         menu_servers: Vec::new(),
-        traffic: TrafficTracker::default(),
         last_activity: initial_activity,
         last_icon: (initial_mode, initial_activity),
     })));
@@ -949,7 +929,7 @@ fn poll_traffic(state: &SharedTray) {
     let Some(tray) = guard.as_mut() else {
         return;
     };
-    let activity = tray.traffic.sample(tray.app.flow_totals());
+    let activity = TrafficActivity::from_delta(tray.app.traffic.sample(tray.app.flow_totals()));
     tray.last_activity = activity;
     let mode = ProxyIconMode::from_config(&tray.app.snapshot());
     let next_icon = (mode, activity);
@@ -1305,17 +1285,34 @@ mod tests {
     use super::*;
 
     #[test]
-    fn traffic_tracker_transitions() {
-        let mut tracker = TrafficTracker::default();
-        assert_eq!(tracker.sample(Some((100, 200))), TrafficActivity::Idle);
-        assert_eq!(tracker.sample(Some((100, 350))), TrafficActivity::In);
-        assert_eq!(tracker.sample(Some((250, 350))), TrafficActivity::Out);
-        assert_eq!(tracker.sample(Some((400, 500))), TrafficActivity::Both);
-        assert_eq!(tracker.sample(Some((400, 500))), TrafficActivity::Idle);
-        // 引擎重启计数回退：重设基准，不发生下溢或误闪
-        assert_eq!(tracker.sample(Some((10, 50))), TrafficActivity::Idle);
-        // 引擎停机：回落空闲并清空基准
-        assert_eq!(tracker.sample(None), TrafficActivity::Idle);
+    fn traffic_activity_from_delta_four_states() {
+        let states = (
+            TrafficActivity::from_delta(Traffic {
+                inbound: 0,
+                outbound: 0,
+            }),
+            TrafficActivity::from_delta(Traffic {
+                inbound: 10,
+                outbound: 0,
+            }),
+            TrafficActivity::from_delta(Traffic {
+                inbound: 0,
+                outbound: 20,
+            }),
+            TrafficActivity::from_delta(Traffic {
+                inbound: 10,
+                outbound: 20,
+            }),
+        );
+        assert_eq!(
+            states,
+            (
+                TrafficActivity::Idle,
+                TrafficActivity::In,
+                TrafficActivity::Out,
+                TrafficActivity::Both,
+            )
+        );
     }
 
     #[test]

@@ -30,6 +30,7 @@ pub mod startup;
 pub mod strategy;
 pub mod subscription;
 pub mod sysproxy;
+pub mod traffic;
 pub mod update;
 
 pub const APP_NAME: &str = "Shadowsocks Rust";
