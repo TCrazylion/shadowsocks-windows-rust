@@ -14,6 +14,7 @@ use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::label::Label;
+use gpui_kit::component::resizable::{resizable_panel, v_resizable};
 use gpui_kit::component::scroll::ScrollableElement;
 use gpui_kit::component::{ActiveTheme, Sizable, TitleBar, VirtualListScrollHandle};
 use gpui_kit::prelude::*;
@@ -214,7 +215,7 @@ impl Render for LogWindow {
             div()
                 .id("log-body")
                 .test_support()
-                .flex_1()
+                .size_full()
                 .min_h_0()
                 .child(
                     v_virtual_list(
@@ -238,7 +239,7 @@ impl Render for LogWindow {
             div()
                 .id("log-wrapped")
                 .test_support()
-                .flex_1()
+                .size_full()
                 .min_h_0()
                 .track_scroll(self.scroll.as_ref())
                 .overflow_y_scrollbar()
@@ -278,8 +279,23 @@ impl Render for LogWindow {
                 ),
             )
             .child(self.render_toolbar(cx))
-            .child(body)
-            .child(traffic_chart(&self.traffic, cx))
+            .child(
+                div().flex_1().min_h_0().w_full().child(
+                    v_resizable("log-split")
+                        .child(
+                            resizable_panel()
+                                .size(px(225.))
+                                .size_range(px(100.)..Pixels::MAX)
+                                .child(body),
+                        )
+                        .child(
+                            resizable_panel()
+                                .size(px(340.))
+                                .size_range(px(120.)..Pixels::MAX)
+                                .child(traffic_chart(&self.traffic, cx)),
+                        ),
+                ),
+            )
     }
 }
 

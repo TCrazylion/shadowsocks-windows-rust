@@ -987,7 +987,7 @@ pub fn log_window_options() -> WindowOptions {
     titled_window_options(
         t!("log.title").to_string(),
         point(px(320.), px(180.)),
-        size(px(860.), px(520.)),
+        size(px(860.), px(640.)),
         size(px(600.), px(360.)),
     )
 }

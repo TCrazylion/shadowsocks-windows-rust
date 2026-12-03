@@ -1,9 +1,10 @@
 //! 日志窗口底部的实时流量速率图表（对应 C# `LogForm` 的 `trafficChart`）。
 //!
-//! 展示最近 60 秒的入站（橙）与出站（淡蓝紫）平滑曲线，右侧锚定当前速率，
-//! 左侧显示自适应纵轴刻度，左上角以普通元素叠放图例。
+//! 展示最近 60 秒的入站（橙）与出站（淡蓝紫）平滑曲线，绘图区内侧右缘显示当前速率，
+//! 左侧显示自适应纵轴刻度，右侧一列以普通元素垂直居中叠放图例。
 
-use gpui_kit::component::{ActiveTheme, h_flex};
+use gpui_kit::component::label::Label;
+use gpui_kit::component::{ActiveTheme, h_flex, v_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::{
     App, FontWeight, Hsla, PathBuilder, Pixels, Point, SharedString, TestSupportExt, TextAlign,
@@ -13,9 +14,11 @@ use rust_i18n::t;
 
 use ss_core::traffic::{MIN_AXIS_MAX, TRAFFIC_WINDOW, Traffic, TrafficView, format_rate, scale_bytes};
 
-const CHART_HEIGHT: f32 = 120.;
+const MIN_CHART_HEIGHT: f32 = 120.;
 const LEFT_GUTTER: f32 = 64.;
-const RIGHT_GUTTER: f32 = 88.;
+const RIGHT_GUTTER: f32 = 80.;
+const RATE_RIGHT_INSET: f32 = 4.;
+const LABEL_GAP: f32 = 2.;
 const TOP_PAD: f32 = 4.;
 const BOTTOM_PAD: f32 = 4.;
 const FONT_SIZE: f32 = 11.;
@@ -27,12 +30,21 @@ const OUTBOUND_RGB: u32 = 0x8080ff;
 
 /// 计算入站与出站末端数字的顶部纵坐标（绘图区局部坐标，范围 `0..=(height - line_h)`）。
 ///
-/// 各自以曲线末端点居中并夹在绘图区内；若两段纵向区间相交（间距小于一行），
-/// 优先把靠上的那段上移一行；若上移会超出顶部，则改为把靠下的那段下移一行并夹到底部内。
+/// 各自优先放在曲线末端点上方一行（留 2px 间距），上方放不下时改放末端点下方一行，
+/// 并夹在绘图区内；若两段纵向区间相交（间距小于一行），优先把靠上的那段上移一行，
+/// 若上移会超出顶部则改为把靠下的那段下移一行并夹到底部内。
 pub(crate) fn label_tops(y_in: f32, y_out: f32, line_h: f32, height: f32) -> (f32, f32) {
     let max_top = (height - line_h).max(0.);
-    let mut top_in = (y_in - line_h / 2.).clamp(0., max_top);
-    let mut top_out = (y_out - line_h / 2.).clamp(0., max_top);
+    let anchor = |y: f32| {
+        let above = y - line_h - LABEL_GAP;
+        if above >= 0. {
+            above.min(max_top)
+        } else {
+            (y + LABEL_GAP).clamp(0., max_top)
+        }
+    };
+    let mut top_in = anchor(y_in);
+    let mut top_out = anchor(y_out);
 
     if (top_in - top_out).abs() < line_h {
         if top_in <= top_out {
@@ -222,26 +234,26 @@ pub fn traffic_chart(view: &TrafficView, cx: &mut App) -> impl IntoElement {
                 );
             }
 
-            // 右侧末端当前速率（锚定各自曲线末端点，相交时错开）
+            // 绘图区内侧右缘的末端当前速率（右对齐到右缘往左 4px，锚定末端点并在相交时错开）
             let (top_in, top_out) = label_tops(
                 y_local(latest.inbound),
                 y_local(latest.outbound),
                 LABEL_LINE_HEIGHT,
                 plot_h,
             );
-            let rate_left = plot_left + px(plot_w + 6.);
+            let rate_right = plot_left + px((plot_w - RATE_RIGHT_INSET).max(0.));
             paint_text(
                 in_rate_text.clone(),
-                point(rate_left, plot_top + px(top_in)),
-                TextAlign::Left,
+                point(rate_right, plot_top + px(top_in)),
+                TextAlign::Right,
                 inbound_color,
                 window,
                 cx,
             );
             paint_text(
                 out_rate_text.clone(),
-                point(rate_left, plot_top + px(top_out)),
-                TextAlign::Left,
+                point(rate_right, plot_top + px(top_out)),
+                TextAlign::Right,
                 outbound_color,
                 window,
                 cx,
@@ -250,35 +262,47 @@ pub fn traffic_chart(view: &TrafficView, cx: &mut App) -> impl IntoElement {
     )
     .size_full();
 
-    let legend = h_flex()
+    let legend = v_flex()
         .absolute()
-        .left(px(LEFT_GUTTER + 8.))
-        .top(px(TOP_PAD + 4.))
-        .gap_3()
-        .items_center()
+        .top_0()
+        .bottom_0()
+        .right_0()
+        .w(px(RIGHT_GUTTER))
+        .justify_center()
+        .gap_2()
+        .pl_2()
         .text_size(px(FONT_SIZE))
         .text_color(muted)
+        .whitespace_nowrap()
         .child(
             h_flex()
                 .gap_1()
                 .items_center()
-                .child(div().size(px(8.)).rounded_full().bg(inbound_color))
-                .child(t!("log.inbound").to_string()),
+                .child(div().flex_none().w(px(16.)).h(px(2.)).bg(inbound_color))
+                .child(
+                    Label::new(t!("log.inbound").to_string())
+                        .text_size(px(FONT_SIZE))
+                        .text_color(muted),
+                ),
         )
         .child(
             h_flex()
                 .gap_1()
                 .items_center()
-                .child(div().size(px(8.)).rounded_full().bg(outbound_color))
-                .child(t!("log.outbound").to_string()),
+                .child(div().flex_none().w(px(16.)).h(px(2.)).bg(outbound_color))
+                .child(
+                    Label::new(t!("log.outbound").to_string())
+                        .text_size(px(FONT_SIZE))
+                        .text_color(muted),
+                ),
         );
 
     div()
         .id("traffic-chart")
         .test_support()
         .relative()
-        .w_full()
-        .h(px(CHART_HEIGHT))
+        .size_full()
+        .min_h(px(MIN_CHART_HEIGHT))
         .bg(theme.background)
         .border_t_1()
         .border_color(theme.border)
@@ -293,20 +317,24 @@ mod tests {
     use gpui_kit::{Context, Render, TestAppContext, WindowOptions, size};
 
     #[test]
-    fn label_tops_shifts_upper_up_when_overlapping() {
+    fn label_tops_places_above_and_shifts_upper_up_when_overlapping() {
+        let (top_in, top_out) = label_tops(80., 40., 12., 112.);
+        assert_eq!(top_in, 80. - 12. - LABEL_GAP);
+        assert_eq!(top_out, 40. - 12. - LABEL_GAP);
+
         let (top_in, top_out) = label_tops(60., 64., 12., 112.);
         assert!(
-            top_in <= top_out - 12. && top_in >= 0.,
-            "expected upper shifted up without overlap: ({top_in}, {top_out})"
+            top_in <= top_out - 12. && top_in >= 0. && top_out + 12. <= 64.,
+            "expected upper shifted up without overlap above endpoints: ({top_in}, {top_out})"
         );
     }
 
     #[test]
-    fn label_tops_pushes_lower_down_near_top() {
+    fn label_tops_places_below_near_top_and_separates() {
         let (top_in, top_out) = label_tops(2., 4., 12., 112.);
         assert!(
-            top_in >= 0. && top_out >= top_in + 12. && top_out <= 100.,
-            "expected lower pushed down near top: ({top_in}, {top_out})"
+            top_in >= 2. + LABEL_GAP && top_out >= top_in + 12. && top_out <= 100.,
+            "expected labels placed below near-top endpoints without overlap: ({top_in}, {top_out})"
         );
     }
 
@@ -322,6 +350,7 @@ mod tests {
 
     #[gpui_kit::test]
     fn traffic_chart_renders_container_and_computes_labels(cx: &mut TestAppContext) {
+        let _serial = crate::ui_tests::serial();
         cx.update(gpui_kit::init);
         let view = TrafficView {
             rates: vec![Traffic {
@@ -357,7 +386,7 @@ mod tests {
         let options = WindowOptions {
             window_bounds: Some(gpui_kit::WindowBounds::Windowed(gpui_kit::Bounds::new(
                 point(px(0.), px(0.)),
-                size(px(500.), px(200.)),
+                size(px(500.), px(300.)),
             ))),
             ..Default::default()
         };
@@ -368,7 +397,16 @@ mod tests {
 
         cx.update_window(handle, |_, window, cx| {
             window.render_frame(cx);
-            assert_eq!(window.find("traffic-chart").bounds().size.height, px(120.));
+            assert_eq!(window.find("traffic-chart").bounds().size.height, px(300.));
+            let texts = gpui_kit::base::test_support::texts(window);
+            assert!(
+                texts.iter().any(|t| t.text() == "Inbound"),
+                "expected Inbound legend text; texts = {texts:?}"
+            );
+            assert!(
+                texts.iter().any(|t| t.text() == "Outbound"),
+                "expected Outbound legend text; texts = {texts:?}"
+            );
         })
         .unwrap();
     }

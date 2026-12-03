@@ -34,7 +34,7 @@ use crate::windows::{
 /// `rust_i18n::set_locale` 是进程全局的：`windows_render_in_every_language` 切换语言时，
 /// 并行运行的其他测试正在点击的按钮会因为文案变宽变窄而在指针底下挪位，
 /// 点击落空。真实程序只在启动时设定一次语言，不存在这个问题；这里串行即可。
-fn serial() -> MutexGuard<'static, ()> {
+pub(crate) fn serial() -> MutexGuard<'static, ()> {
     static SERIAL: OnceLock<Mutex<()>> = OnceLock::new();
     SERIAL
         .get_or_init(|| Mutex::new(()))
@@ -519,7 +519,8 @@ fn log_window_title_shows_totals_and_refreshes_without_new_logs(cx: &mut TestApp
     .unwrap();
 }
 
-/// 图表在日志正文下方：图表高 120px 且可见；正文可见、有高度、底边不高于图表顶边。
+/// 图表在日志正文下方：默认窗口下正文与图表均可见且有高度，正文底边等于图表顶边，
+/// 且图表默认占约六成（高于正文）。
 #[gpui_kit::test]
 fn log_window_chart_sits_below_the_log_body(cx: &mut TestAppContext) {
     let _serial = serial();
@@ -537,19 +538,23 @@ fn log_window_chart_sits_below_the_log_body(cx: &mut TestAppContext) {
         .expect("open log window")
     });
 
+    cx.update_window(handle, |_, window, cx| window.render_frame(cx))
+        .unwrap();
+    cx.run_until_parked();
     cx.update_window(handle, |_, window, cx| {
         window.render_frame(cx);
         let body = window.find("log-body");
         let chart = window.find("traffic-chart");
-        assert!(chart.visible() && chart.bounds().size.height == gpui_kit::px(120.));
         assert!(body.visible() && body.bounds().size.height > gpui_kit::px(0.));
-        assert!(body.bounds().bottom() <= chart.bounds().origin.y);
+        assert!(chart.visible() && chart.bounds().size.height > gpui_kit::px(0.));
+        assert_eq!(body.bounds().bottom(), chart.bounds().origin.y);
+        assert!(chart.bounds().size.height > body.bounds().size.height);
     })
     .unwrap();
 }
 
 /// 最小窗口（600×360，`log_window_options` 的最小尺寸）下布局仍成立：
-/// 图表高 120px、正文可见有高度、四个工具栏控件都可见。
+/// 正文高度不小于 100px、图表高度不小于 120px，四个工具栏控件都可见。
 #[gpui_kit::test]
 fn log_window_layout_holds_at_the_minimum_size(cx: &mut TestAppContext) {
     let _serial = serial();
@@ -570,15 +575,64 @@ fn log_window_layout_holds_at_the_minimum_size(cx: &mut TestAppContext) {
         .expect("open log window")
     });
 
+    cx.update_window(handle, |_, window, cx| window.render_frame(cx))
+        .unwrap();
+    cx.run_until_parked();
     cx.update_window(handle, |_, window, cx| {
         window.render_frame(cx);
         let body = window.find("log-body");
         let chart = window.find("traffic-chart");
-        assert!(chart.visible() && chart.bounds().size.height == gpui_kit::px(120.));
-        assert!(body.visible() && body.bounds().size.height > gpui_kit::px(0.));
+        assert!(body.visible() && body.bounds().size.height >= gpui_kit::px(100.));
+        assert!(chart.visible() && chart.bounds().size.height >= gpui_kit::px(120.));
         for id in ["clear-logs", "log-wrap", "log-top-most", "open-log-location"] {
             assert!(window.find(id).visible(), "{id} must stay visible at 600x360");
         }
+    })
+    .unwrap();
+}
+
+/// 分隔条可拖：往上拖到头后日志正文停在下限 100px、图表相应变高，两边仍可见。
+#[gpui_kit::test]
+fn log_window_splitter_can_be_dragged(cx: &mut TestAppContext) {
+    let _serial = serial();
+    let dir = tempfile::tempdir().unwrap();
+    let (_runtime, app) = start_controller(dir.path());
+    cx.update(gpui_kit::init);
+
+    let (handle, _view) = cx.update(|cx| {
+        let app = app.clone();
+        gpui_kit::open_window(
+            crate::bridge::log_window_options(),
+            cx,
+            |window, cx| cx.new(|cx| LogWindow::new(app.clone(), window, cx)),
+        )
+        .expect("open log window")
+    });
+
+    cx.update_window(handle, |_, window, cx| window.render_frame(cx))
+        .unwrap();
+    cx.run_until_parked();
+    let chart_before = cx
+        .update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            let chart_h = window.find("traffic-chart").bounds().size.height;
+            let handle_center = window.find(("resizable-handle", 0usize)).bounds().center();
+            window.drag(
+                handle_center,
+                gpui_kit::point(handle_center.x, gpui_kit::px(0.)),
+                cx,
+            );
+            chart_h
+        })
+        .unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        let body = window.find("log-body");
+        let chart = window.find("traffic-chart");
+        assert_eq!(body.bounds().size.height, gpui_kit::px(100.));
+        assert!(chart.bounds().size.height > chart_before);
+        assert!(body.visible() && chart.visible());
     })
     .unwrap();
 }
