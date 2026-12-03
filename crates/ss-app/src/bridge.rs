@@ -421,6 +421,15 @@ fn open_window<V: Render>(
     let app = model.read(cx).app.clone();
     match gpui_kit::open_window(options, cx, |window, cx| build(app, model.clone(), window, cx)) {
         Ok((handle, _)) => {
+            // 拦截系统关窗请求：回调恒为「标记移除并返回 false」，让平台窗口对象
+            // 在原生窗口销毁前由 gpui 的移除路径（下一帧）释放，不放行默认销毁。
+            // 唯一注册点：八个窗口的关窗行为必须一致，退出路径不走这里。
+            let _ = handle.update(cx, |_, window, cx| {
+                window.on_window_should_close(cx, |window, _cx| {
+                    window.remove_window();
+                    false
+                })
+            });
             model.update(cx, |model, cx| {
                 model.set_handle(kind, Some(handle));
                 cx.notify();
