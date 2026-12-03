@@ -12,3 +12,7 @@ gui-config.json.bak
 pac.txt
 user-rule.txt
 ss_win_temp/
+
+# 本地规划文档、任务台账与辅助脚本，默认不上传
+/docs/
+/scripts/
