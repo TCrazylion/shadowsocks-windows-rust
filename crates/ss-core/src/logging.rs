@@ -174,6 +174,7 @@ struct MemoryLayer {
 
 struct FieldCollector {
     message: String,
+    log_target: Option<String>,
     extra: Vec<String>,
 }
 
@@ -183,10 +184,11 @@ impl Visit for FieldCollector {
     }
 
     fn record_str(&mut self, field: &Field, value: &str) {
-        if field.name() == "message" {
-            self.message = value.to_string();
-        } else {
-            self.extra.push(format!("{}={}", field.name(), value));
+        match field.name() {
+            "message" => self.message = value.to_string(),
+            "log.target" => self.log_target = Some(value.to_string()),
+            "log.module_path" | "log.file" | "log.line" => {}
+            name => self.extra.push(format!("{name}={value}")),
         }
     }
 }
@@ -242,10 +244,30 @@ static FILTER: std::sync::OnceLock<FilterHandle> = std::sync::OnceLock::new();
 
 type FilterHandle = tracing_subscriber::reload::Handle<tracing_subscriber::EnvFilter, Registry>;
 
-/// `RUST_LOG` 优先；否则按"详细日志"开关取 debug / info。
+/// 开启"详细日志"时的默认过滤指令（`RUST_LOG` 未设置时生效）：
+/// - `info`：兜底级别，界面框架（gpui）、渲染器、HTTP 客户端等其他库保持 info
+/// - `ss_core=debug`：本程序核心库调试日志
+/// - `ss_rust=debug`：ss-app 是 bin crate（`[[bin]] name = "ss-rust"`，没有 lib 目标），
+///   所以它的日志 target 是 `ss_rust::…`
+/// - `shadowsocks=debug`：shadowsocks 引擎相关的 crate 都是这个前缀（前缀匹配，同时覆盖 `shadowsocks_service`）
+/// - `shadowsocks::relay::tcprelay::proxy_stream::client=trace`：定向放开该模块唯一一条 trace，
+///   记录每条 TCP 代理连接实际连往哪台服务器（不放开整个 `shadowsocks::relay`）
+const VERBOSE_FILTER: &str = concat!(
+    "info,",
+    "ss_core=debug,",
+    "ss_rust=debug,",
+    "shadowsocks=debug,",
+    "shadowsocks::relay::tcprelay::proxy_stream::client=trace",
+);
+
+fn default_filter(verbose: bool) -> tracing_subscriber::EnvFilter {
+    tracing_subscriber::EnvFilter::new(if verbose { VERBOSE_FILTER } else { "info" })
+}
+
+/// `RUST_LOG` 优先；否则按"详细日志"开关取定向 verbose 规则或全局 info。
 fn build_filter(verbose: bool) -> tracing_subscriber::EnvFilter {
     tracing_subscriber::EnvFilter::try_from_default_env()
-        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new(if verbose { "debug" } else { "info" }))
+        .unwrap_or_else(|_| default_filter(verbose))
 }
 
 /// 运行时切换"详细日志"（对应 C# `ToggleVerboseLogging` → `NLogConfig.LoadConfiguration()`）。
@@ -267,6 +289,7 @@ where
     fn on_event(&self, event: &Event<'_>, _ctx: Context<'_, S>) {
         let mut collector = FieldCollector {
             message: String::new(),
+            log_target: None,
             extra: Vec::new(),
         };
         event.record(&mut collector);
@@ -278,7 +301,9 @@ where
             message.push_str(&collector.extra.join(" "));
         }
 
-        let target = event.metadata().target().to_string();
+        let target = collector
+            .log_target
+            .unwrap_or_else(|| event.metadata().target().to_string());
         let level = *event.metadata().level();
         let (date, time) = local_now();
         let line = format!("{date} {time}|{level}|{target}|{message}");
@@ -439,5 +464,89 @@ mod tests {
             .collect();
         names.sort();
         assert_eq!(names, vec!["shadowsocks.log", "shadowsocks.log.1"]);
+    }
+
+    fn capture_with_filter(verbose: bool, emit: impl FnOnce()) -> (Vec<LogEntry>, String) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let log_path = dir.path().join("shadowsocks.log");
+        let buffer = Arc::new(LogBuffer::new(64));
+        let writer = Arc::new(LogWriter::open(log_path.clone(), MAX_LOG_FILE_BYTES));
+        let subscriber = Registry::default()
+            .with(default_filter(verbose))
+            .with(MemoryLayer {
+                buffer: buffer.clone(),
+                writer,
+            });
+        tracing::subscriber::with_default(subscriber, emit);
+        let (entries, _) = buffer.lines_since(0);
+        let file_text = std::fs::read_to_string(&log_path).expect("read log file");
+        (entries, file_text)
+    }
+
+    #[test]
+    fn verbose_filter_rules() {
+        let (entries, _) = capture_with_filter(true, || {
+            tracing::debug!(target: "gpui::window", "gpui-debug");
+            tracing::info!(target: "gpui::window", "gpui-info");
+            tracing::debug!(target: "ss_core::controller", "core-debug");
+            tracing::debug!(target: "ss_rust::tray", "app-debug");
+            tracing::debug!(
+                target: "shadowsocks_service::local::socks::server::socks5::tcprelay",
+                "svc-debug"
+            );
+            tracing::trace!(
+                target: "shadowsocks::relay::tcprelay::proxy_stream::client",
+                "client-trace"
+            );
+            tracing::trace!(target: "shadowsocks::relay::tcprelay::aead", "aead-trace");
+        });
+        let msgs: Vec<&str> = entries.iter().map(|e| e.message.as_str()).collect();
+        assert!(!msgs.contains(&"gpui-debug"));
+        assert!(msgs.contains(&"gpui-info"));
+        assert!(msgs.contains(&"core-debug"));
+        assert!(msgs.contains(&"app-debug"));
+        assert!(msgs.contains(&"svc-debug"));
+        assert!(msgs.contains(&"client-trace"));
+        assert!(!msgs.contains(&"aead-trace"));
+    }
+
+    #[test]
+    fn non_verbose_filter_rules() {
+        let (entries, _) = capture_with_filter(false, || {
+            tracing::debug!(target: "ss_core::controller", "core-debug");
+            tracing::info!(target: "ss_core::controller", "core-info");
+        });
+        let msgs: Vec<&str> = entries.iter().map(|e| e.message.as_str()).collect();
+        assert!(!msgs.contains(&"core-debug"));
+        assert!(msgs.contains(&"core-info"));
+    }
+
+    #[test]
+    fn log_bridged_and_extra_fields_formatting() {
+        let (entries, file_text) = capture_with_filter(true, || {
+            let record = log::Record::builder()
+                .args(format_args!("connected tcp remote 1.2.3.4:8388"))
+                .level(log::Level::Trace)
+                .target("shadowsocks::relay::tcprelay::proxy_stream::client")
+                .module_path(Some("shadowsocks::relay::tcprelay::proxy_stream::client"))
+                .file(Some("client.rs"))
+                .line(Some(134))
+                .build();
+            tracing_log::format_trace(&record).expect("format_trace");
+            tracing::info!(target: "ss_core::controller", port = 1080u16, "listening");
+        });
+
+        let first_line = file_text.lines().next().unwrap_or_default();
+        assert_eq!(
+            (entries[0].target.as_str(), entries[0].message.as_str()),
+            (
+                "shadowsocks::relay::tcprelay::proxy_stream::client",
+                "connected tcp remote 1.2.3.4:8388",
+            )
+        );
+        assert!(first_line.ends_with(
+            "|TRACE|shadowsocks::relay::tcprelay::proxy_stream::client|connected tcp remote 1.2.3.4:8388"
+        ));
+        assert_eq!(entries[1].message, "listening port=1080");
     }
 }
