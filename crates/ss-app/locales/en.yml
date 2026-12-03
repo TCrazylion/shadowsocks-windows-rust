@@ -57,6 +57,7 @@ config.move_down: Move Down
 config.new_server: New server
 config.server_address: Server IP
 config.server_port: Server Port
+config.server_address_port: Address/Port
 config.password: Password
 config.show_password: Show Password
 config.encryption: Encryption

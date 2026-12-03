@@ -12,8 +12,7 @@ use gpui_kit::component::form::{Field, Form};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::label::Label;
 use gpui_kit::component::scroll::ScrollableElement;
-use gpui_kit::component::select::{Select, SelectDelegate, SelectEvent, SelectItem, SelectState};
-use gpui_kit::component::separator::Separator;
+use gpui_kit::component::select::{SearchableVec, Select, SelectEvent, SelectItem, SelectState};
 use gpui_kit::component::theme::Theme;
 use gpui_kit::component::{
     ActiveTheme, Disableable, IndexPath, Sizable, TitleBar, WindowExt, h_flex, h_resizable,
@@ -173,7 +172,7 @@ pub struct ConfigWindow {
     server: Entity<InputState>,
     port: Entity<InputState>,
     password: Entity<InputState>,
-    method: Entity<SelectState<MethodList>>,
+    method: Entity<SelectState<SearchableVec<MethodItem>>>,
     plugin: Entity<InputState>,
     plugin_opts: Entity<InputState>,
     plugin_args: Entity<InputState>,
@@ -217,7 +216,7 @@ impl ConfigWindow {
 
         let (list, method_index) = method_list(&initial.method);
         let method = cx.new(|cx| {
-            SelectState::new(list, Some(method_index), window, cx)
+            SelectState::new(list, Some(IndexPath::new(method_index)), window, cx)
         });
 
         // 输入变化 → 标记未保存；回车 → 应用（对应 C# AcceptButton）
@@ -236,7 +235,7 @@ impl ConfigWindow {
                 }
             }));
         }
-        subs.push(cx.subscribe(&method, |this, _, event: &SelectEvent<MethodList>, cx| {
+        subs.push(cx.subscribe(&method, |this, _, event: &SelectEvent<SearchableVec<MethodItem>>, cx| {
             if matches!(event, SelectEvent::Confirm(_)) {
                 this.mark_dirty(cx);
             }
@@ -372,7 +371,7 @@ impl ConfigWindow {
         let (list, index) = method_list(&server.method);
         self.method.update(cx, |state, cx| {
             state.set_items(list, window, cx);
-            state.set_selected_index(Some(index), window, cx);
+            state.set_selected_index(Some(IndexPath::new(index)), window, cx);
         });
 
         self.loading = false;
@@ -740,7 +739,7 @@ impl ConfigWindow {
                 Form::vertical()
                     .label_width(px(88.))
                     .children(vec![
-                        Field::new().label(t!("config.server").to_string()).child(
+                        Field::new().label(t!("config.server_address_port").to_string()).child(
                             h_flex()
                                 .w_full()
                                 .gap_2()
@@ -886,81 +885,33 @@ impl SelectItem for MethodItem {
     }
 }
 
-/// 加密下拉框的数据：一组一组排列的算法，组与组之间画一条分隔线。
-struct MethodList {
-    groups: Vec<Vec<MethodItem>>,
-}
-
-impl SelectDelegate for MethodList {
-    type Item = MethodItem;
-
-    fn sections_count(&self, _: &App) -> usize {
-        self.groups.len()
-    }
-
-    fn items_count(&self, section: usize) -> usize {
-        self.groups.get(section).map_or(0, Vec::len)
-    }
-
-    fn item(&self, ix: IndexPath) -> Option<&Self::Item> {
-        self.groups.get(ix.section)?.get(ix.row)
-    }
-
-    fn position<V>(&self, value: &V) -> Option<IndexPath>
-    where
-        Self::Item: SelectItem<Value = V>,
-        V: PartialEq,
-    {
-        self.groups
-            .iter()
-            .enumerate()
-            .find_map(|(section, group)| {
-                group
-                    .iter()
-                    .position(|item| item.value() == value)
-                    .map(|row| IndexPath::default().section(section).row(row))
-            })
-    }
-
-    /// 第一组上方不画线，其余每组上方一条分隔线。
-    fn render_section_header(
-        &self,
-        section: usize,
-        _: &mut Window,
-        _: &mut App,
-    ) -> Option<AnyElement> {
-        (section > 0).then(|| div().px_2().child(Separator::horizontal()).into_any_element())
-    }
-}
-
 /// 加密下拉框的数据与当前算法选中的位置。
-/// 引擎支持但不在清单里的算法补进最后一组；不受支持的按 C# 的做法换成默认算法。
-fn method_list(method: &str) -> (MethodList, IndexPath) {
+/// 引擎支持但不在清单里的算法补在末尾；不受支持的按 C# 的做法换成默认算法。
+fn method_list(method: &str) -> (SearchableVec<MethodItem>, usize) {
     let method = normalize_method(method);
-    let mut groups: Vec<Vec<MethodItem>> = METHOD_GROUPS
+    let mut items: Vec<MethodItem> = METHOD_GROUPS
         .iter()
-        .map(|group| group.iter().map(|m| MethodItem::new(m)).collect())
+        .copied()
+        .flatten()
+        .map(|m| MethodItem::new(m))
         .collect();
-    let listed = groups.iter().flatten().any(|item| item.value == method);
-    if !listed {
+    let mut index = items.iter().position(|item| item.value == method);
+    if index.is_none() {
         if is_supported_method(method) {
-            if let Some(last) = groups.last_mut() {
-                last.push(MethodItem::new(method));
-            }
+            items.push(MethodItem::new(method));
+            index = Some(items.len() - 1);
         } else {
             tracing::warn!(
                 "encryption method \"{}\" is not supported, replacing with {}",
                 method,
                 SERVER_DEFAULT_METHOD
             );
+            index = items
+                .iter()
+                .position(|item| item.value == SERVER_DEFAULT_METHOD);
         }
     }
-    let list = MethodList { groups };
-    let index = list
-        .position(&method.to_string())
-        .or_else(|| list.position(&SERVER_DEFAULT_METHOD.to_string()))
-        .unwrap_or_default();
-    (list, index)
+    (SearchableVec::new(items), index.unwrap_or(0))
 }
 
 impl Render for ConfigWindow {

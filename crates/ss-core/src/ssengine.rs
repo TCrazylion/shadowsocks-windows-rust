@@ -29,7 +29,7 @@ use crate::strategy::{
 };
 
 /// 引擎实际支持的加密方法，按上游 shadowsocks-rust README「Supported Ciphers」的分组排列
-/// （AEAD 2022、AEAD、Stream），供 GUI 下拉框按组分节；上游标为 Deprecated 的流加密不开启。
+/// （AEAD 2022、AEAD、Stream）；上游标为 Deprecated 的流加密不开启。
 /// `plain` 与 `none` 是同一算法，只列 `plain`。
 /// 与 C# 版的差异：引擎（shadowsocks-crypto）不支持 `aes-192-gcm`
 /// （该算法从未进入 Shadowsocks 官方规范），此处不列出；C# 版支持的 `xchacha20-ietf-poly1305`

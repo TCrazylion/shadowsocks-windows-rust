@@ -57,6 +57,7 @@ config.move_down: 下移
 config.new_server: 未配置的服务器
 config.server_address: 服务器地址
 config.server_port: 服务器端口
+config.server_address_port: 地址/端口
 config.password: 密码
 config.show_password: 显示密码
 config.encryption: 加密
