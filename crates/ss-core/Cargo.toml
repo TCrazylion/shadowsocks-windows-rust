@@ -3,6 +3,7 @@ name = "ss-core"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
 description = "Core (non-GUI) logic of the Shadowsocks Windows client rewrite: config, engine bridge, PAC, system proxy, SIP003 plugins"
 
 [dependencies]

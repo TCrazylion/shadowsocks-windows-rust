@@ -3,9 +3,10 @@ resolver = "2"
 members = ["crates/ss-core", "crates/ss-app"]
 
 [workspace.package]
-version = "0.3.0"
+version = "0.4.0"
 edition = "2021"
 license = "GPL-3.0"
+repository = "https://github.com/TCrazylion/shadowsocks-windows-rust"
 
 [workspace.dependencies]
 # Shadowsocks engine (reused as library, not rewritten)

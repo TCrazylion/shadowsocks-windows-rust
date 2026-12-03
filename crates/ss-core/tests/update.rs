@@ -100,8 +100,16 @@ async fn t5_update_check_disabled_when_feed_empty() {
     let fetcher = Fetcher::new(&GuiConfig::default(), None);
     let res = check_for_update(&fetcher, "", "0.2.0", "", false).await;
     assert_eq!(
-        (res, RELEASE_FEED_URL.is_empty(), update_check_enabled()),
-        (Err(UpdateCheckError::Disabled), true, false)
+        (
+            res,
+            RELEASE_FEED_URL,
+            update_check_enabled(),
+        ),
+        (
+            Err(UpdateCheckError::Disabled),
+            "https://api.github.com/repos/TCrazylion/shadowsocks-windows-rust/releases",
+            true,
+        )
     );
 }
 

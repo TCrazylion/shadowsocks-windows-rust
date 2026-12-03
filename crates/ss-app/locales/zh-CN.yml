@@ -30,6 +30,7 @@ tray.allow_lan: 允许其他设备连入
 tray.auto_start: 开机启动
 tray.associate_ss_links: "关联 ss:// 链接"
 tray.edit_hotkeys: 编辑快捷键...
+tray.help: 帮助
 tray.show_logs: 显示日志...
 tray.verbose_logging: 详细记录日志
 tray.show_plugin_output: 显示插件输出
@@ -37,6 +38,7 @@ tray.updates_menu: 更新...
 tray.check_update: 检查更新
 tray.auto_check_update: 启动时检查更新
 tray.check_prerelease: 检查测试版更新
+tray.about: 关于...
 tray.quit: 退出
 tray.more_servers: "...超过 %{max} 个（共 %{total} 个）"
 tray.tooltip_running: "正在运行：端口 %{port}"
@@ -219,3 +221,17 @@ update.downloading: 下载中...
 update.action_skip: 跳过此版本
 update.action_later: 暂不
 update.up_to_date: 当前已是最新版本。
+
+# ---- 关于窗口 ----
+about.title: 关于 Shadowsocks Rust
+about.version: "版本 %{version}"
+about.description: 使用 Rust 与 GPUI 重写的 Shadowsocks Windows 客户端，兼容 shadowsocks-windows 配置。
+about.license_label: 开源协议
+about.repo_label: 项目主页
+about.credits_heading: 致谢与核心开源组件
+about.credit_ss_windows: "• shadowsocks-windows — C# 参考实现、托盘图标与 PAC 模板"
+about.credit_ss_rust: "• shadowsocks-rust — Shadowsocks 协议与本地代理引擎"
+about.credit_gpui: "• gpui-kit — 桌面图形界面框架"
+about.credit_tray: "• tray-icon / muda — 系统托盘与右键菜单"
+about.open_repo: 访问 GitHub 仓库
+about.close: 关闭

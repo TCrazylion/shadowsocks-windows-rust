@@ -88,6 +88,7 @@ const ID_PLUGIN_OUTPUT: &str = "plugin_output";
 const ID_CHECK_UPDATE: &str = "check_update";
 const ID_AUTO_CHECK_UPDATE: &str = "auto_check_update";
 const ID_CHECK_PRERELEASE: &str = "check_prerelease";
+const ID_ABOUT: &str = "about";
 const ID_QUIT: &str = "quit";
 /// 服务器条目 id 前缀："srv-<index>"
 const ID_SERVER_PREFIX: &str = "srv-";
@@ -699,22 +700,14 @@ fn run_tray(app: AppHandle) {
         cfg.showPluginOutput,
         None,
     );
+    let about_item = MenuItem::with_id(ID_ABOUT, t!("tray.about"), true, None);
     let quit_item = MenuItem::with_id(ID_QUIT, t!("tray.quit"), true, None);
 
-    let menu = Menu::new();
-    let _ = menu.append(&proxy_menu);
-    let _ = menu.append(&servers_top);
-    let _ = menu.append(&pac_menu);
-    let _ = menu.append(&forward_proxy);
-    let _ = menu.append(&online_config);
-    let _ = menu.append(&share_lan);
-    let _ = menu.append(&auto_start);
-    let _ = menu.append(&protocol_assoc);
-    let _ = menu.append(&edit_hotkeys);
-    let _ = menu.append(&PredefinedMenuItem::separator());
-    let _ = menu.append(&show_logs);
-    let _ = menu.append(&verbose_log);
-    let _ = menu.append(&plugin_output);
+    // ---- 帮助（顺序同 C# MenuViewController：日志 / 插件输出 / 更新 / 关于）----
+    let help_menu = Submenu::with_id("help", t!("tray.help"), true);
+    let _ = help_menu.append(&show_logs);
+    let _ = help_menu.append(&verbose_log);
+    let _ = help_menu.append(&plugin_output);
     let update_handles = if ss_core::update::update_check_enabled() {
         let check_update = MenuItem::with_id(ID_CHECK_UPDATE, t!("tray.check_update"), true, None);
         let auto_check_update = CheckMenuItem::with_id(
@@ -732,8 +725,11 @@ fn run_tray(app: AppHandle) {
             None,
         );
         let update_menu = Submenu::with_id("update", t!("tray.updates_menu"), true);
-        let _ = update_menu.append_items(&[&check_update, &auto_check_update, &check_prerelease]);
-        let _ = menu.append(&update_menu);
+        let _ = update_menu.append(&check_update);
+        let _ = update_menu.append(&PredefinedMenuItem::separator());
+        let _ = update_menu.append(&auto_check_update);
+        let _ = update_menu.append(&check_prerelease);
+        let _ = help_menu.append(&update_menu);
         Some(UpdateMenuHandles {
             auto_check_update,
             check_prerelease,
@@ -741,6 +737,22 @@ fn run_tray(app: AppHandle) {
     } else {
         None
     };
+    let _ = help_menu.append(&about_item);
+
+    // 顶层菜单顺序与分区横线对齐 C# MenuViewController.LoadMenu
+    let menu = Menu::new();
+    let _ = menu.append(&proxy_menu);
+    let _ = menu.append(&servers_top);
+    let _ = menu.append(&pac_menu);
+    let _ = menu.append(&forward_proxy);
+    let _ = menu.append(&online_config);
+    let _ = menu.append(&PredefinedMenuItem::separator());
+    let _ = menu.append(&auto_start);
+    let _ = menu.append(&protocol_assoc);
+    let _ = menu.append(&share_lan);
+    let _ = menu.append(&PredefinedMenuItem::separator());
+    let _ = menu.append(&edit_hotkeys);
+    let _ = menu.append(&help_menu);
     let _ = menu.append(&PredefinedMenuItem::separator());
     let _ = menu.append(&quit_item);
 
@@ -1071,6 +1083,7 @@ fn handle_menu_event(state: &SharedTray, id: &str) {
             let enabled = !app.snapshot().checkPreRelease;
             app.send(Command::SetCheckPreRelease(enabled));
         }
+        ID_ABOUT => crate::bridge::send(UiCommand::OpenAboutWindow),
         ID_QUIT => app.send(Command::Quit),
         _ => {
             if let Some(index) = id.strip_prefix(ID_SERVER_PREFIX) {

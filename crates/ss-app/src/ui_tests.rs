@@ -1572,3 +1572,36 @@ fn closing_config_window_clears_handle_in_app_model(cx: &mut TestAppContext) {
     );
 }
 
+#[gpui_kit::test]
+fn about_window_renders_in_both_languages(cx: &mut TestAppContext) {
+    use crate::windows::about_window::AboutWindow;
+
+    let _serial = serial();
+    cx.update(gpui_kit::init);
+
+    let (handle, _view) = cx.update(|cx| {
+        gpui_kit::open_window(
+            crate::bridge::about_window_options(),
+            cx,
+            |window, cx| cx.new(|cx| AboutWindow::new(window, cx)),
+        )
+        .expect("open about window")
+    });
+
+    for locale in ["en", "zh-CN"] {
+        rust_i18n::set_locale(locale);
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            let expected = rust_i18n::t!("about.open_repo", locale = locale).to_string();
+            assert_eq!(
+                window.find("about-open-repo").label(),
+                Some(expected.as_str()),
+                "about window must render in {locale}"
+            );
+            assert!(window.try_find("about-close").is_some());
+        })
+        .unwrap();
+    }
+    rust_i18n::set_locale("en");
+}
+

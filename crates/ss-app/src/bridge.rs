@@ -24,9 +24,10 @@ use ss_core::update::{Release, UpdateCheck, UpdateCheckError};
 
 use crate::i18n;
 use crate::windows::{
-    config_window::ConfigWindow, forward_proxy_window::ForwardProxyWindow,
-    hotkey_window::HotkeyWindow, log_window::LogWindow, online_config_window::OnlineConfigWindow,
-    share_window::ShareWindow, update_window::UpdateWindow,
+    about_window::AboutWindow, config_window::ConfigWindow,
+    forward_proxy_window::ForwardProxyWindow, hotkey_window::HotkeyWindow, log_window::LogWindow,
+    online_config_window::OnlineConfigWindow, share_window::ShareWindow,
+    update_window::UpdateWindow,
 };
 
 /// 托盘线程发往 GPUI 主线程的命令。
@@ -55,6 +56,8 @@ pub enum UiCommand {
     OpenShareWindow,
     /// 从屏幕扫描二维码
     ScanQrCodeFromScreen,
+    /// 打开"关于"窗口
+    OpenAboutWindow,
 }
 
 static UI_TX: OnceLock<mpsc::UnboundedSender<UiCommand>> = OnceLock::new();
@@ -82,6 +85,7 @@ pub enum WindowKind {
     Hotkey,
     Share,
     Update,
+    About,
 }
 
 /// 全局应用模型（GPUI Entity）。
@@ -89,7 +93,7 @@ pub struct AppModel {
     pub app: AppHandle,
     pub cfg: GuiConfig,
     /// 各窗口的句柄，下标 = `WindowKind as usize`（长度 = `WindowKind` 的变体数）
-    windows: [Option<AnyWindowHandle>; 7],
+    windows: [Option<AnyWindowHandle>; 8],
     pub update_view: Option<Entity<UpdateWindow>>,
     /// 监听窗口关闭；Subscription 被 drop 即取消，必须一直持有
     _on_window_closed: Subscription,
@@ -110,7 +114,7 @@ impl AppModel {
         Self {
             app,
             cfg,
-            windows: [None; 7],
+            windows: [None; 8],
             update_view: None,
             _on_window_closed: on_window_closed,
         }
@@ -217,6 +221,9 @@ pub fn init(
                     open_share_window(cx);
                 }
                 UiCommand::ScanQrCodeFromScreen => scan_qrcode_from_screen(cx),
+                UiCommand::OpenAboutWindow => {
+                    open_about_window(cx);
+                }
             });
         }
     })
@@ -383,6 +390,15 @@ fn open_log_window(cx: &mut App) -> Option<AnyWindowHandle> {
         WindowKind::Log,
         log_window_options(),
         |app, _, window, cx| cx.new(|cx| LogWindow::new(app, window, cx)),
+    )
+}
+
+pub(crate) fn open_about_window(cx: &mut App) -> Option<AnyWindowHandle> {
+    open_window(
+        cx,
+        WindowKind::About,
+        about_window_options(),
+        |_, _, window, cx| cx.new(|cx| AboutWindow::new(window, cx)),
     )
 }
 
@@ -696,7 +712,7 @@ pub(crate) fn handle_scanned_qr_result_in_window(
 }
 
 /// 仅安全打开已确认的 `http://` / `https://` URL（直接调用 `ShellExecuteW`，绝不走 `cmd /c start`）。
-fn open_http_url(url: &str) {
+pub(crate) fn open_http_url(url: &str) {
     let trimmed = url.trim();
     let lower = trimmed.to_ascii_lowercase();
     if !(lower.starts_with("http://") || lower.starts_with("https://")) || trimmed.contains('\0') {
@@ -982,5 +998,14 @@ pub fn share_window_options() -> WindowOptions {
         point(px(360.), px(200.)),
         size(px(660.), px(400.)),
         size(px(560.), px(360.)),
+    )
+}
+
+pub fn about_window_options() -> WindowOptions {
+    titled_window_options(
+        t!("about.title").to_string(),
+        point(px(460.), px(240.)),
+        size(px(500.), px(380.)),
+        size(px(440.), px(340.)),
     )
 }

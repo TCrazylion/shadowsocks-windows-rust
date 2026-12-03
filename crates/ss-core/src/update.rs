@@ -1,7 +1,6 @@
 //! 更新检查、附件下载与升级时的 PAC 版本迁移（对应 C# `Controller/Service/UpdateChecker.cs`）。
 //!
-//! 仓库坐标 [`RELEASE_FEED_URL`] 当前留空，表示更新检查功能整体隐藏；
-//! 填入 `https://api.github.com/repos/<owner>/<repo>/releases` 即启用。
+//! 仓库坐标 [`RELEASE_FEED_URL`] 指向 GitHub Releases API；若留空则隐藏更新检查功能。
 
 use std::cmp::Ordering;
 use std::path::{Path, PathBuf};
@@ -13,7 +12,8 @@ use crate::pac::{generate_pac_content, read_user_rules, PAC_FILE};
 /// GitHub Releases API 地址。
 ///
 /// 留空表示功能隐藏；填 `https://api.github.com/repos/<owner>/<repo>/releases` 即启用。
-pub const RELEASE_FEED_URL: &str = "";
+pub const RELEASE_FEED_URL: &str =
+    "https://api.github.com/repos/TCrazylion/shadowsocks-windows-rust/releases";
 
 /// 发布源 JSON 的最大抓取体积（10 MiB）。
 pub const RELEASES_MAX_BYTES: u64 = 10 * 1024 * 1024;

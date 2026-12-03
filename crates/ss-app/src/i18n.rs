@@ -501,10 +501,10 @@ mod tests {
             assert!(
                 [
                     "tray", "config", "log", "dialog", "error", "online", "forward", "hotkey",
-                    "share", "update",
+                    "share", "update", "about",
                 ]
                 .contains(&group),
-                "{key} is not under tray/config/log/dialog/error/online/forward/hotkey/share/update"
+                "{key} is not under tray/config/log/dialog/error/online/forward/hotkey/share/update/about"
             );
         }
     }

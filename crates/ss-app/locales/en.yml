@@ -30,6 +30,7 @@ tray.allow_lan: Allow other Devices to connect
 tray.auto_start: Start on Boot
 tray.associate_ss_links: "Associate ss:// Links"
 tray.edit_hotkeys: Edit Hotkeys...
+tray.help: Help
 tray.show_logs: Show Logs...
 tray.verbose_logging: Verbose Logging
 tray.show_plugin_output: Show Plugin Output
@@ -37,6 +38,7 @@ tray.updates_menu: Updates...
 tray.check_update: Check for Updates
 tray.auto_check_update: Check for Updates at Startup
 tray.check_prerelease: Check Pre-release Version
+tray.about: About...
 tray.quit: Quit
 tray.more_servers: "... %{max} shown, %{total} in total"
 tray.tooltip_running: "Running: Port %{port}"
@@ -219,3 +221,17 @@ update.downloading: Downloading...
 update.action_skip: Skip This Version
 update.action_later: Later
 update.up_to_date: You are already using the latest version.
+
+# ---- 关于窗口 ----
+about.title: About Shadowsocks Rust
+about.version: "Version %{version}"
+about.description: Shadowsocks Windows client rewritten in Rust with GPUI, compatible with shadowsocks-windows configs.
+about.license_label: License
+about.repo_label: Repository
+about.credits_heading: Credits & Open Source
+about.credit_ss_windows: "• shadowsocks-windows — C# reference client, tray icons & PAC template"
+about.credit_ss_rust: "• shadowsocks-rust — Shadowsocks protocol & local proxy engine"
+about.credit_gpui: "• gpui-kit — Desktop GUI framework"
+about.credit_tray: "• tray-icon / muda — System tray & context menus"
+about.open_repo: Open GitHub Repository
+about.close: Close

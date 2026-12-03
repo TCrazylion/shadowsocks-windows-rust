@@ -33,6 +33,8 @@ pub mod sysproxy;
 pub mod update;
 
 pub const APP_NAME: &str = "Shadowsocks Rust";
+/// 项目仓库地址（与 `Cargo.toml` 的 `[workspace.package].repository` 保持一致）。
+pub const REPO_URL: &str = env!("CARGO_PKG_REPOSITORY");
 /// 显示用版本（托盘提示、日志）。
 pub const APP_VERSION: &str = concat!("ss-rust/", env!("CARGO_PKG_VERSION"));
 /// 写入 `gui-config.json` 的 `version`：四段纯数字（如 `0.2.0.0`）。
