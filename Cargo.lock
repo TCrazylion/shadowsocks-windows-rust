@@ -7802,7 +7802,7 @@ dependencies = [
 
 [[package]]
 name = "ss-app"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "chrono",
  "gpui-kit",
@@ -7822,7 +7822,7 @@ dependencies = [
 
 [[package]]
 name = "ss-core"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "anyhow",
  "aws-lc-sys",
