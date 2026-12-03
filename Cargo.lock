@@ -145,20 +145,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "aes-gcm-siv"
-version = "0.12.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4c32325128cb24de2a2d14d92da7569dae7073f9e47334521d494747fa94d902"
-dependencies = [
- "aead",
- "aes 0.9.4",
- "cipher 0.5.2",
- "ctr",
- "ctutils",
- "polyval",
-]
-
-[[package]]
 name = "ahash"
 version = "0.8.15"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1001,18 +987,6 @@ dependencies = [
  "jobserver",
  "libc",
  "shlex",
-]
-
-[[package]]
-name = "ccm"
-version = "0.6.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0be9b34d99d395af800e996c5784f810f8400ccd64202f91859dc677825b5378"
-dependencies = [
- "aead",
- "cipher 0.5.2",
- "ctr",
- "ctutils",
 ]
 
 [[package]]
@@ -7556,24 +7530,17 @@ version = "0.8.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b404a62ebea5003f44b9a2748dee7555c5f9ae39896508e466a2a91ee6fa5df5"
 dependencies = [
- "aead",
  "aes 0.9.4",
  "aes-gcm",
- "aes-gcm-siv",
  "aws-lc-rs",
  "blake3",
  "bytes",
- "ccm",
  "cfg-if",
  "chacha20poly1305",
- "ctr",
- "ghash",
  "hkdf 0.13.0",
  "md-5 0.11.0",
  "rand 0.10.4",
  "sha1",
- "sm4",
- "subtle",
 ]
 
 [[package]]
@@ -7753,15 +7720,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "bdd58c3c93c3d278ca835519292445cb4b0d4dc59ccfdf7ceadaab3f8aeb4038"
 dependencies = [
  "version_check",
-]
-
-[[package]]
-name = "sm4"
-version = "0.6.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ff2d621883cdeeaee6759d39f4bc8cd314b29db72b6ac3d6714b31422512ee11"
-dependencies = [
- "cipher 0.5.2",
 ]
 
 [[package]]

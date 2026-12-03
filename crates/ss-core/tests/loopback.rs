@@ -13,7 +13,7 @@ use base64::Engine;
 use common::PASSWORD;
 use shadowsocks::crypto::CipherKind;
 use ss_core::config::{GuiConfig, Server};
-use ss_core::ssengine::{EngineStartError, SsEngine, SUPPORTED_METHODS, system_ipv6_available};
+use ss_core::ssengine::{EngineStartError, METHOD_GROUPS, SsEngine, system_ipv6_available};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
 
@@ -118,7 +118,7 @@ async fn read_http_head(stream: &mut TcpStream) -> Vec<u8> {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn tcp_relay_roundtrip_for_every_aead_method() {
-    for method in SUPPORTED_METHODS.iter().filter(|m| **m != "plain") {
+    for method in METHOD_GROUPS.iter().copied().flatten().filter(|m| **m != "plain") {
         let mut env = start_loopback(method).await;
         let mut stream = common::socks5_connect(env.proxy, "localhost", env.tcp_origin.port()).await;
         stream.write_all(ECHO_TEXT).await.unwrap();

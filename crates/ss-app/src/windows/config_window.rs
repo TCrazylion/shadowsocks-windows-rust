@@ -12,7 +12,8 @@ use gpui_kit::component::form::{Field, Form};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::label::Label;
 use gpui_kit::component::scroll::ScrollableElement;
-use gpui_kit::component::select::{SearchableVec, Select, SelectEvent, SelectState};
+use gpui_kit::component::select::{Select, SelectDelegate, SelectEvent, SelectItem, SelectState};
+use gpui_kit::component::separator::Separator;
 use gpui_kit::component::theme::Theme;
 use gpui_kit::component::{
     ActiveTheme, Disableable, IndexPath, Sizable, TitleBar, WindowExt, h_flex, h_resizable,
@@ -28,7 +29,7 @@ use ss_core::config::{
     self, ConfigError, GuiConfig, Server, MAX_SERVER_TIMEOUT_SEC, SERVER_DEFAULT_METHOD,
 };
 use ss_core::controller::{AppHandle, Command};
-use ss_core::ssengine::{SUPPORTED_METHODS, is_supported_method, normalize_method};
+use ss_core::ssengine::{METHOD_GROUPS, is_supported_method, method_label, normalize_method};
 
 /// 表单校验失败原因（对应 C# `Check*TextBox` 的提示文案）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -172,7 +173,7 @@ pub struct ConfigWindow {
     server: Entity<InputState>,
     port: Entity<InputState>,
     password: Entity<InputState>,
-    method: Entity<SelectState<SearchableVec<String>>>,
+    method: Entity<SelectState<MethodList>>,
     plugin: Entity<InputState>,
     plugin_opts: Entity<InputState>,
     plugin_args: Entity<InputState>,
@@ -214,23 +215,9 @@ impl ConfigWindow {
         let timeout = text_input("", window, cx);
         let local_port = text_input(&cfg.localPort.to_string(), window, cx);
 
-        let mut methods: Vec<String> = SUPPORTED_METHODS.iter().map(|m| m.to_string()).collect();
-        let initial_method = normalize_method(&initial.method).to_string();
-        let method_index = match methods.iter().position(|m| m == &initial_method) {
-            Some(index) => index,
-            None if is_supported_method(&initial_method) => {
-                methods.push(initial_method.clone());
-                methods.len() - 1
-            }
-            None => default_method_index(&methods),
-        };
+        let (list, method_index) = method_list(&initial.method);
         let method = cx.new(|cx| {
-            SelectState::new(
-                SearchableVec::new(methods),
-                Some(IndexPath::new(method_index)),
-                window,
-                cx,
-            )
+            SelectState::new(list, Some(method_index), window, cx)
         });
 
         // 输入变化 → 标记未保存；回车 → 应用（对应 C# AcceptButton）
@@ -249,7 +236,7 @@ impl ConfigWindow {
                 }
             }));
         }
-        subs.push(cx.subscribe(&method, |this, _, event: &SelectEvent<SearchableVec<String>>, cx| {
+        subs.push(cx.subscribe(&method, |this, _, event: &SelectEvent<MethodList>, cx| {
             if matches!(event, SelectEvent::Confirm(_)) {
                 this.mark_dirty(cx);
             }
@@ -381,28 +368,11 @@ impl ConfigWindow {
         // 已有命令行参数的服务器直接把参数框显示出来，避免参数被悄悄藏住
         self.plugin_args_visible = !server.plugin_args.trim().is_empty();
 
-        // 加密下拉：引擎支持但不在常用列表里的方法补进去；
-        // 不受支持的按 C# 的做法用默认方法代替
-        let mut methods: Vec<String> = SUPPORTED_METHODS.iter().map(|m| m.to_string()).collect();
-        let server_method = normalize_method(&server.method).to_string();
-        let index = match methods.iter().position(|m| m == &server_method) {
-            Some(index) => index,
-            None if is_supported_method(&server_method) => {
-                methods.push(server_method.clone());
-                methods.len() - 1
-            }
-            None => {
-                tracing::warn!(
-                    "encryption method \"{}\" is not supported, replacing with {}",
-                    server.method,
-                    SERVER_DEFAULT_METHOD
-                );
-                default_method_index(&methods)
-            }
-        };
+        // 加密下拉：见 `method_list`
+        let (list, index) = method_list(&server.method);
         self.method.update(cx, |state, cx| {
-            state.set_items(SearchableVec::new(methods), window, cx);
-            state.set_selected_index(Some(IndexPath::new(index)), window, cx);
+            state.set_items(list, window, cx);
+            state.set_selected_index(Some(index), window, cx);
         });
 
         self.loading = false;
@@ -770,8 +740,13 @@ impl ConfigWindow {
                 Form::vertical()
                     .label_width(px(88.))
                     .children(vec![
-                        Field::new().label(t!("config.server_address").to_string()).child(Input::new(&self.server).id("input-server").w_full()),
-                        Field::new().label(t!("config.server_port").to_string()).child(Input::new(&self.port).id("input-port").w_full()),
+                        Field::new().label(t!("config.server").to_string()).child(
+                            h_flex()
+                                .w_full()
+                                .gap_2()
+                                .child(Input::new(&self.server).id("input-server").flex_1().min_w_0())
+                                .child(Input::new(&self.port).id("input-port").w(px(120.))),
+                        ),
                         Field::new().label(t!("config.password").to_string()).child(
                             v_flex()
                                 .gap_1()
@@ -828,6 +803,9 @@ impl ConfigWindow {
             .w_full()
             .items_center()
             .gap_4()
+            // 窗口窄或文案长（英文）时折行，不把右侧按钮挤出窗口
+            .flex_wrap()
+            .gap_y_2()
             .px_4()
             .py_3()
             .border_t_1()
@@ -852,35 +830,137 @@ impl ConfigWindow {
                         this.mark_dirty(cx);
                     })),
             )
-            .child(div().flex_1())
+            // 按钮成组靠右：折到下一行时也保持靠右
             .child(
-                Button::new("ok")
-                    .label(t!("dialog.ok").to_string())
-                    .primary()
-                    .on_click(cx.listener(|this, _, window, cx| this.on_ok(window, cx))),
-            )
-            .child(
-                Button::new("cancel")
-                    .label(t!("dialog.cancel").to_string())
-                    .on_click(|_, window, _| window.remove_window()),
-            )
-            .child(
-                Button::new("apply")
-                    .label(t!("dialog.apply").to_string())
-                    .disabled(!self.dirty)
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        this.apply_config(window, cx);
-                    })),
+                h_flex()
+                    .ml_auto()
+                    .gap_4()
+                    .child(
+                        Button::new("ok")
+                            .label(t!("dialog.ok").to_string())
+                            .primary()
+                            .on_click(cx.listener(|this, _, window, cx| this.on_ok(window, cx))),
+                    )
+                    .child(
+                        Button::new("cancel")
+                            .label(t!("dialog.cancel").to_string())
+                            .on_click(|_, window, _| window.remove_window()),
+                    )
+                    .child(
+                        Button::new("apply")
+                            .label(t!("dialog.apply").to_string())
+                            .disabled(!self.dirty)
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.apply_config(window, cx);
+                            })),
+                    ),
             )
     }
 }
 
-/// 不受支持的加密方法的替换项在常用列表里的位置（C# 用默认方法代替）。
-fn default_method_index(methods: &[String]) -> usize {
-    methods
+/// 加密下拉框的一项：算法名（存入配置的值）与显示文字。
+#[derive(Clone, PartialEq)]
+struct MethodItem {
+    value: String,
+    label: String,
+}
+
+impl MethodItem {
+    fn new(method: &str) -> Self {
+        Self {
+            value: method.to_string(),
+            label: method_label(method).to_string(),
+        }
+    }
+}
+
+impl SelectItem for MethodItem {
+    type Value = String;
+
+    fn title(&self) -> SharedString {
+        self.label.clone().into()
+    }
+
+    fn value(&self) -> &String {
+        &self.value
+    }
+}
+
+/// 加密下拉框的数据：一组一组排列的算法，组与组之间画一条分隔线。
+struct MethodList {
+    groups: Vec<Vec<MethodItem>>,
+}
+
+impl SelectDelegate for MethodList {
+    type Item = MethodItem;
+
+    fn sections_count(&self, _: &App) -> usize {
+        self.groups.len()
+    }
+
+    fn items_count(&self, section: usize) -> usize {
+        self.groups.get(section).map_or(0, Vec::len)
+    }
+
+    fn item(&self, ix: IndexPath) -> Option<&Self::Item> {
+        self.groups.get(ix.section)?.get(ix.row)
+    }
+
+    fn position<V>(&self, value: &V) -> Option<IndexPath>
+    where
+        Self::Item: SelectItem<Value = V>,
+        V: PartialEq,
+    {
+        self.groups
+            .iter()
+            .enumerate()
+            .find_map(|(section, group)| {
+                group
+                    .iter()
+                    .position(|item| item.value() == value)
+                    .map(|row| IndexPath::default().section(section).row(row))
+            })
+    }
+
+    /// 第一组上方不画线，其余每组上方一条分隔线。
+    fn render_section_header(
+        &self,
+        section: usize,
+        _: &mut Window,
+        _: &mut App,
+    ) -> Option<AnyElement> {
+        (section > 0).then(|| div().px_2().child(Separator::horizontal()).into_any_element())
+    }
+}
+
+/// 加密下拉框的数据与当前算法选中的位置。
+/// 引擎支持但不在清单里的算法补进最后一组；不受支持的按 C# 的做法换成默认算法。
+fn method_list(method: &str) -> (MethodList, IndexPath) {
+    let method = normalize_method(method);
+    let mut groups: Vec<Vec<MethodItem>> = METHOD_GROUPS
         .iter()
-        .position(|m| m == SERVER_DEFAULT_METHOD)
-        .unwrap_or(0)
+        .map(|group| group.iter().map(|m| MethodItem::new(m)).collect())
+        .collect();
+    let listed = groups.iter().flatten().any(|item| item.value == method);
+    if !listed {
+        if is_supported_method(method) {
+            if let Some(last) = groups.last_mut() {
+                last.push(MethodItem::new(method));
+            }
+        } else {
+            tracing::warn!(
+                "encryption method \"{}\" is not supported, replacing with {}",
+                method,
+                SERVER_DEFAULT_METHOD
+            );
+        }
+    }
+    let list = MethodList { groups };
+    let index = list
+        .position(&method.to_string())
+        .or_else(|| list.position(&SERVER_DEFAULT_METHOD.to_string()))
+        .unwrap_or_default();
+    (list, index)
 }
 
 impl Render for ConfigWindow {

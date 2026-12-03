@@ -28,31 +28,35 @@ use crate::strategy::{
     probe_server_http, BalancerTuning, LoadStrategy, ProbeTarget, WeightedBalancer,
 };
 
-/// 引擎实际支持的加密方法列表（供 GUI 下拉框与校验使用）。
-/// 分组与上游 shadowsocks-rust README「Supported Ciphers」一致（AEAD 2022、AEAD、Stream），
-/// 上游标为 Deprecated 的流加密不开启。`plain` 与 `none` 是同一算法，只列 `plain`；
-/// `xchacha20-ietf-poly1305` 上游 README 未列，为兼容已有配置保留。
+/// 引擎实际支持的加密方法，按上游 shadowsocks-rust README「Supported Ciphers」的分组排列
+/// （AEAD 2022、AEAD、Stream），供 GUI 下拉框按组分节；上游标为 Deprecated 的流加密不开启。
+/// `plain` 与 `none` 是同一算法，只列 `plain`。
 /// 与 C# 版的差异：引擎（shadowsocks-crypto）不支持 `aes-192-gcm`
-/// （该算法从未进入 Shadowsocks 官方规范），此处不列出。
-pub const SUPPORTED_METHODS: &[&str] = &[
-    "2022-blake3-aes-128-gcm",
-    "2022-blake3-aes-256-gcm",
-    "2022-blake3-chacha20-poly1305",
-    "2022-blake3-chacha8-poly1305",
-    "aes-128-gcm",
-    "aes-256-gcm",
-    "chacha20-ietf-poly1305",
-    "xchacha20-ietf-poly1305",
-    "plain",
+/// （该算法从未进入 Shadowsocks 官方规范），此处不列出；C# 版支持的 `xchacha20-ietf-poly1305`
+/// 上游 README 未列，按上游清单不提供。
+pub const METHOD_GROUPS: [&[&str]; 3] = [
+    &[
+        "2022-blake3-aes-128-gcm",
+        "2022-blake3-aes-256-gcm",
+        "2022-blake3-chacha20-poly1305",
+        "2022-blake3-chacha8-poly1305",
+    ],
+    &["aes-128-gcm", "aes-256-gcm", "chacha20-ietf-poly1305"],
+    &["plain"],
 ];
 
 pub fn is_supported_method(method: &str) -> bool {
     method.trim().parse::<CipherKind>().is_ok()
 }
 
-/// `none` 与 `plain` 是同一算法，下拉框合并显示为 `plain` 一项。
+/// `none` 与 `plain` 是同一算法，下拉框里合并为同一项。
 pub fn normalize_method(method: &str) -> &str {
     if method == "none" { "plain" } else { method }
+}
+
+/// 算法在下拉框里的显示文字（`plain` 与 `none` 合并显示）。
+pub fn method_label(method: &str) -> &str {
+    if method == "plain" { "plain/none" } else { method }
 }
 
 /// 引擎启动失败原因（对应 C# `Reload()` catch 块里对 SocketException 的翻译）。
@@ -652,17 +656,23 @@ mod tests {
 
     #[test]
     fn supported_methods_match_upstream_list() {
-        for m in SUPPORTED_METHODS {
+        for m in METHOD_GROUPS.iter().copied().flatten() {
             assert!(is_supported_method(m), "{m} should be supported");
         }
         assert!(!is_supported_method("rc4-md5"));
         assert!(!is_supported_method("bf-cfb"));
         assert!(is_supported_method("none"));
+        assert!(!is_supported_method("xchacha20-ietf-poly1305"));
     }
 
     #[test]
     fn none_is_shown_as_plain() {
         assert_eq!(normalize_method("none"), "plain");
+    }
+
+    #[test]
+    fn plain_is_labelled_with_both_names() {
+        assert_eq!(method_label("plain"), "plain/none");
     }
 
     #[test]

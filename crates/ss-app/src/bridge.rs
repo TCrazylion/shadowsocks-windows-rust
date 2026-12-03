@@ -942,7 +942,7 @@ pub fn config_window_options() -> WindowOptions {
     titled_window_options(
         t!("config.title").to_string(),
         point(px(180.), px(140.)),
-        size(px(940.), px(640.)),
+        size(px(760.), px(800.)),
         size(px(760.), px(520.)),
     )
 }
