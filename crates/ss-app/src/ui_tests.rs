@@ -21,7 +21,7 @@ use ss_core::config::{GuiConfig, HotkeyConfig, LogViewerConfig, Server};
 use ss_core::controller::{AppHandle, Command, CoreController};
 use ss_core::hotkey::{HotkeySlotStatus, validate_hotkey_config};
 
-use crate::bridge::{AppModel, WindowKind};
+use crate::bridge::{AppModel, UiCommand, WindowKind};
 use crate::hotkey::{ApplyReport, HotkeyApplyFn, SlotApplyResult};
 use crate::windows::{
     config_window::ConfigWindow, forward_proxy_window::ForwardProxyWindow,
@@ -1531,6 +1531,35 @@ fn first_run_opens_the_config_window_without_an_error_dialog(cx: &mut TestAppCon
         assert!(window.try_find(("server-row", 0usize)).is_some());
     })
     .unwrap();
+
+    // 托盘上点"打开"（这里投递同一条命令）：已开着配置窗口时，新开的窗口必须被
+    // 前置。测试平台开窗时不会自动激活，只有显式前置才成为活动窗口。
+    // `bridge::init` 的全局 model 整个进程只登记一次，这两条规则只能钉在这个测试里
+    crate::bridge::send(UiCommand::OpenAboutWindow);
+    cx.run_until_parked();
+    let about = cx
+        .update(|cx| crate::bridge::model().read(cx).handle(WindowKind::About))
+        .expect("the about window opens");
+    let is_active = cx
+        .update_window(about, |_, window, _| window.is_window_active())
+        .unwrap();
+    assert!(
+        is_active,
+        "a window opened from the tray must be brought to the front"
+    );
+
+    // 程序自己的流程开窗：不切到前台
+    let forward_proxy = cx
+        .update(|cx| crate::bridge::open_forward_proxy_window(cx))
+        .expect("open forward proxy window");
+    cx.run_until_parked();
+    let is_active = cx
+        .update_window(forward_proxy, |_, window, _| window.is_window_active())
+        .unwrap();
+    assert!(
+        !is_active,
+        "a window the program opens on its own must not come to the front"
+    );
 }
 
 /// 两种语言下各渲染一遍配置窗口与日志窗口：不 panic，且文案随语言切换。

@@ -196,10 +196,10 @@ pub fn init(
         while let Some(cmd) = ui_rx.recv().await {
             cx.update(|cx| match cmd {
                 UiCommand::OpenConfigWindow => {
-                    open_config_window(cx);
+                    open_from_tray(cx, WindowKind::Config, open_config_window);
                 }
                 UiCommand::OpenLogWindow => {
-                    open_log_window(cx);
+                    open_from_tray(cx, WindowKind::Log, open_log_window);
                 }
                 UiCommand::ImportFromClipboard => import_from_clipboard(cx),
                 UiCommand::ImportText { text, confirm } => import_text(cx, text, confirm),
@@ -209,20 +209,20 @@ pub fn init(
                     edit_online_pac_url(cx, enable_after)
                 }
                 UiCommand::OpenOnlineConfigWindow => {
-                    open_online_config_window(cx);
+                    open_from_tray(cx, WindowKind::OnlineConfig, open_online_config_window);
                 }
                 UiCommand::OpenForwardProxyWindow => {
-                    open_forward_proxy_window(cx);
+                    open_from_tray(cx, WindowKind::ForwardProxy, open_forward_proxy_window);
                 }
                 UiCommand::OpenHotkeyWindow => {
-                    open_hotkey_window(cx);
+                    open_from_tray(cx, WindowKind::Hotkey, open_hotkey_window);
                 }
                 UiCommand::OpenShareWindow => {
-                    open_share_window(cx);
+                    open_from_tray(cx, WindowKind::Share, open_share_window);
                 }
                 UiCommand::ScanQrCodeFromScreen => scan_qrcode_from_screen(cx),
                 UiCommand::OpenAboutWindow => {
-                    open_about_window(cx);
+                    open_from_tray(cx, WindowKind::About, open_about_window);
                 }
             });
         }
@@ -460,6 +460,23 @@ fn open_window<V: Render>(
             None
         }
     }
+}
+
+/// 托盘 / 热键发来的「打开 xx」命令：新开的窗口要前置（Windows 不保证新显示的
+/// 窗口成为前台，它可能被压在已开着的窗口后面）；已开着的窗口由 [`open_window`]
+/// 前置。程序自己的流程开窗不切前台，所以只在这里做。
+fn open_from_tray(
+    cx: &mut App,
+    kind: WindowKind,
+    open: fn(&mut App) -> Option<AnyWindowHandle>,
+) -> Option<AnyWindowHandle> {
+    let opened = model().read(cx).handle(kind);
+    let handle = open(cx);
+    // 只有新开的窗口（返回的句柄和原先登记的不同）才前置，已开着的上面已经前置过
+    if let Some(new) = handle.filter(|handle| Some(*handle) != opened) {
+        let _ = new.update(cx, |_, window, _| window.activate_window());
+    }
+    handle
 }
 
 /// 日志窗口关闭时读取当前几何与最大化状态，合并进当前配置后经
