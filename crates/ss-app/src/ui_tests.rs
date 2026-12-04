@@ -802,6 +802,176 @@ fn log_window_non_wrap_mode_shows_scrollbar(cx: &mut TestAppContext) {
     );
 }
 
+/// 不换行模式横向滚动之一：写入超长行后内容层（`log-lines-width`）宽于可视区、
+/// 横向滚动条出现（横向 max_offset > 0，内容不溢出时 gpui 按此规则跳过轨道渲染）；
+/// 清空日志后内容层回到可视宽以内、横向滚动条随之消失。
+#[gpui_kit::test]
+fn log_window_long_line_widens_body_and_shows_h_scrollbar(cx: &mut TestAppContext) {
+    let _serial = serial();
+    let dir = tempfile::tempdir().unwrap();
+    let (_runtime, app) = start_controller(dir.path());
+    cx.update(gpui_kit::init);
+
+    let (handle, view) = cx.update(|cx| {
+        let app = app.clone();
+        gpui_kit::open_window(
+            crate::bridge::log_window_options(&LogViewerConfig::default(), &[]),
+            cx,
+            |window, cx| cx.new(|cx| LogWindow::new(app.clone(), window, cx)),
+        )
+        .expect("open log window")
+    });
+
+    // 清掉启动残留行并完成初始帧布局
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.click("clear-logs", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    let body_and_inner_w = |cx: &mut TestAppContext| {
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            let body_w = window.find("log-body").bounds().size.width;
+            let inner_w = window.find("log-lines-width").bounds().size.width;
+            (body_w, inner_w)
+        })
+        .unwrap()
+    };
+    let h_state = |cx: &mut TestAppContext| cx.update(|cx| view.read(cx).h_scroll_state());
+
+    // 没有长行：内容层不宽于可视区，横向滚动条隐藏
+    let (body_w0, inner_w0) = body_and_inner_w(cx);
+    let (_, h_max0) = h_state(cx);
+    assert!(
+        inner_w0 <= body_w0,
+        "without a long line the inner layer must not exceed the viewport, inner = {inner_w0:?}, body = {body_w0:?}"
+    );
+    assert_eq!(h_max0, gpui_kit::px(0.), "no overflow must hide the horizontal scrollbar");
+
+    // 写入一条超长行：内容层宽于可视区，横向滚动条出现
+    tracing::info!("{}", "X".repeat(400));
+    cx.executor().advance_clock(Duration::from_millis(250));
+    cx.run_until_parked();
+    let (body_w1, inner_w1) = body_and_inner_w(cx);
+    let (_, h_max1) = h_state(cx);
+    assert!(
+        inner_w1 > body_w1,
+        "a long line must widen the inner layer beyond the viewport, inner = {inner_w1:?}, body = {body_w1:?}"
+    );
+    assert!(
+        h_max1 > gpui_kit::px(0.),
+        "horizontal overflow must show the horizontal scrollbar, max = {h_max1:?}"
+    );
+
+    // 清空日志：内容层回到可视宽以内，横向滚动条消失
+    cx.update_window(handle, |_, window, cx| window.click("clear-logs", cx))
+        .unwrap();
+    let (body_w2, inner_w2) = body_and_inner_w(cx);
+    let (_, h_max2) = h_state(cx);
+    assert!(
+        inner_w2 <= body_w2,
+        "after clearing logs the inner layer must not exceed the viewport, inner = {inner_w2:?}, body = {body_w2:?}"
+    );
+    assert_eq!(
+        h_max2,
+        gpui_kit::px(0.),
+        "after clearing logs the horizontal scrollbar must be hidden, max = {h_max2:?}"
+    );
+}
+
+/// 不换行模式横向滚动之二：横向滚轮只动横向句柄、纵向偏移不动；纵向滚轮只动纵向句柄、
+/// 横向偏移不动——两个句柄互不干扰。
+#[gpui_kit::test]
+fn log_window_h_and_v_scroll_are_independent(cx: &mut TestAppContext) {
+    let _serial = serial();
+    let dir = tempfile::tempdir().unwrap();
+    let (_runtime, app) = start_controller(dir.path());
+    cx.update(gpui_kit::init);
+
+    let (handle, view) = cx.update(|cx| {
+        let app = app.clone();
+        gpui_kit::open_window(
+            crate::bridge::log_window_options(&LogViewerConfig::default(), &[]),
+            cx,
+            |window, cx| cx.new(|cx| LogWindow::new(app.clone(), window, cx)),
+        )
+        .expect("open log window")
+    });
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.click("clear-logs", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    // 40 行短日志（纵向溢出，停在底部）+ 1 条超长行（横向溢出）
+    for i in 0..40 {
+        tracing::info!("HSCROLL_LINE_{i:03}");
+    }
+    cx.executor().advance_clock(Duration::from_millis(250));
+    cx.run_until_parked();
+    tracing::info!("{}", "X".repeat(400));
+    cx.executor().advance_clock(Duration::from_millis(250));
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| window.render_frame(cx))
+        .unwrap();
+
+    let state = |cx: &mut TestAppContext| {
+        cx.update(|cx| {
+            let (h_off, h_max) = view.read(cx).h_scroll_state();
+            let (v_off, _) = view.read(cx).scroll_state();
+            (h_off, h_max, v_off)
+        })
+    };
+
+    let (h_before, h_max, v_before) = state(cx);
+    assert!(
+        h_max > gpui_kit::px(0.),
+        "precondition: the long line must give the horizontal handle room, max = {h_max:?}"
+    );
+
+    // 横向滚轮：横向偏移变化，纵向偏移不动
+    cx.update_window(handle, |_, window, cx| {
+        window.scroll(
+            "log-body",
+            gpui_kit::ScrollDelta::Pixels(gpui_kit::point(gpui_kit::px(-300.), gpui_kit::px(0.))),
+            cx,
+        );
+    })
+    .unwrap();
+    let (h_after_h, _, v_after_h) = state(cx);
+    assert!(
+        h_after_h < h_before,
+        "horizontal wheel must move the horizontal handle, before = {h_before:?}, after = {h_after_h:?}"
+    );
+    assert_eq!(
+        v_after_h, v_before,
+        "horizontal wheel must not move the vertical handle"
+    );
+
+    // 纵向滚轮：纵向偏移离开底部，横向偏移不动
+    cx.update_window(handle, |_, window, cx| {
+        window.scroll(
+            "log-body",
+            gpui_kit::ScrollDelta::Pixels(gpui_kit::point(gpui_kit::px(0.), gpui_kit::px(300.))),
+            cx,
+        );
+    })
+    .unwrap();
+    let (h_after_v, _, v_after_v) = state(cx);
+    assert!(
+        v_after_v > v_after_h,
+        "vertical wheel must move the vertical handle away from the bottom, before = {v_after_h:?}, after = {v_after_v:?}"
+    );
+    assert_eq!(
+        h_after_v, h_after_h,
+        "vertical wheel must not move the horizontal handle"
+    );
+}
+
 /// 行级选中与复制的共用准备：开日志窗口、清启动残留、种入 3 行种子日志，
 /// 返回（窗口句柄、实体）。断言行号一律按种子消息在缓冲里的实际位置找，不依赖启动期残余。
 fn open_log_window_with_seed_lines(
@@ -2483,4 +2653,3 @@ fn quit_save_preserves_open_log_window_geometry(cx: &mut TestAppContext) {
     assert_eq!(prefs.top, bounds.origin.y.as_f32() as i32);
     assert!(!prefs.maximized);
 }
-

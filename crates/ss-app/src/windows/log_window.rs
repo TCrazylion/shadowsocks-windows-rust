@@ -37,6 +37,12 @@ const LINE_HEIGHT: Pixels = px(20.);
 const FONT: &str = "Consolas";
 /// 与环形缓冲上限一致
 const MAX_LINES: usize = 5000;
+/// Consolas 12px 下单个 ASCII 字符的步进宽度（无头测试实测：
+/// `text_system().ch_advance('0')` = 7.2px，200 个 '0'/'M'/' ' 整行
+/// `shape_line` 的宽都是 1440px）。
+const ASCII_ADVANCE: Pixels = px(7.2);
+/// 内容宽在最长行之外的余量：行左内边距（pl_2 = 8px）加少量富余，吸收取整误差。
+const CONTENT_WIDTH_SLACK: Pixels = px(12.);
 
 // 日志正文的右键菜单动作（与键盘 Ctrl+C / Ctrl+A 走同一组方法）
 gpui_kit::actions!(ss_rust, [CopyLogSelection, SelectAllLogLines]);
@@ -67,6 +73,32 @@ pub(crate) fn line_text(entry: &LogEntry) -> String {
     )
 }
 
+/// 一个字符按显示宽度计的权重：ASCII 计 1，CJK 等全角计 2。
+fn char_display_width(c: char) -> usize {
+    let code = c as u32;
+    if (0x1100..=0x115F).contains(&code) // Hangul Jamo
+        || (0x2E80..=0x303E).contains(&code) // CJK 部首、符号
+        || (0x3041..=0x33FF).contains(&code) // 平/片假名、注音、CJK 兼容
+        || (0x3400..=0x4DBF).contains(&code) // CJK 扩展 A
+        || (0x4E00..=0x9FFF).contains(&code) // CJK 统一表意
+        || (0xA000..=0xA4CF).contains(&code) // 彝文
+        || (0xAC00..=0xD7A3).contains(&code) // 谚文音节
+        || (0xF900..=0xFAFF).contains(&code) // CJK 兼容表意
+        || (0xFE30..=0xFE4F).contains(&code) // CJK 兼容形式
+        || (0xFF00..=0xFF60).contains(&code) // 全角形式
+        || (0xFFE0..=0xFFE6).contains(&code) // 全角符号
+    {
+        2
+    } else {
+        1
+    }
+}
+
+/// 一行的显示宽度：各字符权重（ASCII 1、CJK 等全角 2）之和。
+fn display_width(text: &str) -> usize {
+    text.chars().map(char_display_width).sum()
+}
+
 pub struct LogWindow {
     app: AppHandle,
     top_most: bool,
@@ -77,6 +109,9 @@ pub struct LogWindow {
     /// 正文的滚动句柄克隆：测试从外壳读取滚动状态用（与正文共享同一份内部状态）
     #[cfg(test)]
     scroll: VirtualListScrollHandle,
+    /// 正文的横向滚动句柄克隆：测试读取横向偏移用（与正文共享同一份内部状态）
+    #[cfg(test)]
+    h_scroll: ScrollHandle,
     /// 正文与图表渲染计数的克隆：测试读取用（与正文/图表共享同一份计数）
     #[cfg(test)]
     render_counts: (Rc<Cell<u32>>, Rc<Cell<u32>>),
@@ -94,6 +129,8 @@ impl LogWindow {
         #[cfg(test)]
         let scroll = body.read(cx).scroll.clone();
         #[cfg(test)]
+        let h_scroll = body.read(cx).h_scroll.clone();
+        #[cfg(test)]
         let render_counts = (
             body.read(cx).render_count.clone(),
             chart.read(cx).render_count.clone(),
@@ -106,6 +143,8 @@ impl LogWindow {
             chart,
             #[cfg(test)]
             scroll,
+            #[cfg(test)]
+            h_scroll,
             #[cfg(test)]
             render_counts,
         };
@@ -126,6 +165,12 @@ impl LogWindow {
     pub(crate) fn scroll_state(&self) -> (Pixels, Pixels) {
         let base = self.scroll.base_handle();
         (base.offset().y, base.max_offset().y)
+    }
+
+    /// 测试观测：横向滚动句柄的（偏移, 最大偏移）。
+    #[cfg(test)]
+    pub(crate) fn h_scroll_state(&self) -> (Pixels, Pixels) {
+        (self.h_scroll.offset().x, self.h_scroll.max_offset().x)
     }
 
     /// 测试观测：正文的行级选区（与正文共享同一份状态）。
@@ -200,6 +245,12 @@ struct LogBody {
     seen: u64,
     wrap: bool,
     scroll: VirtualListScrollHandle,
+    /// 横向滚动句柄（不换行模式）：由 `log-h-scroll` 容器跟踪，与纵向的虚拟列表
+    /// 句柄各自独立——两个滚动容器共用一个句柄会让外层把纵向偏移钳回 0
+    h_scroll: ScrollHandle,
+    /// 当前各行里最长的显示宽度（字符权重和）。来新行时与当前最大值比较，
+    /// 清空日志时归零，环形缓冲挤出旧行后全量重算。
+    max_line_width: usize,
     /// 是否自动跟随底部：只有用户手动滚离底部才置 false，尺寸变化不打断跟随
     follow: bool,
     /// 上一次观测到的滚动偏移，用来区分手动滚动与容器尺寸变化
@@ -235,12 +286,19 @@ impl LogBody {
             }
         });
 
+        let max_line_width = lines
+            .iter()
+            .map(|entry| display_width(&line_text(entry)))
+            .max()
+            .unwrap_or(0);
         let this = Self {
             buffer,
             lines,
             seen,
             wrap,
             scroll: VirtualListScrollHandle::new(),
+            h_scroll: ScrollHandle::new(),
+            max_line_width,
             follow: true,
             last_offset: px(0.),
             sync_offset_after_frame: false,
@@ -280,9 +338,21 @@ impl LogBody {
         if fresh.is_empty() {
             return;
         }
+        for entry in &fresh {
+            self.max_line_width = self.max_line_width.max(display_width(&line_text(entry)));
+        }
         self.lines.extend(fresh);
         let excess = self.lines.len().saturating_sub(MAX_LINES);
         self.lines.drain(..excess);
+        if excess > 0 {
+            // 旧行被挤出后最长行可能变小，全量重算
+            self.max_line_width = self
+                .lines
+                .iter()
+                .map(|entry| display_width(&line_text(entry)))
+                .max()
+                .unwrap_or(0);
+        }
         // 行被挤出时选区行号同步前移；整段被挤出就清空选区
         if excess > 0 {
             self.selection = self.selection.and_then(|(start, end)| {
@@ -334,6 +404,12 @@ impl LogBody {
         max <= px(0.) || base.offset().y <= -max + px(2.)
     }
 
+    /// 不换行模式下内容层的像素宽度：最长行显示宽 × ASCII 步进宽度 + 余量。
+    /// CJK 权重（计 2）按 2 倍步进预留，偏保守、只会多留不会裁字。
+    fn content_width(&self) -> Pixels {
+        self.max_line_width as f32 * ASCII_ADVANCE + CONTENT_WIDTH_SLACK
+    }
+
     fn clear(&mut self, cx: &mut Context<Self>) {
         // 清屏幕时连日志文件一起清（含轮转备份）。失败静默，对齐 C# DoClearLogs 的
         // `try { File.Delete(filename); } catch { }`；不能经日志系统记这条失败——
@@ -343,6 +419,7 @@ impl LogBody {
         self.buffer.clear();
         self.lines.clear();
         self.seen = self.buffer.generation();
+        self.max_line_width = 0;
         self.follow = true;
         self.last_offset = px(0.);
         // 行全没了，选区随之清空（与被挤出同一条规则）
@@ -474,7 +551,7 @@ impl Render for LogBody {
                 this.select_all();
             }));
 
-        // 不换行：每行定高，用虚拟列表只构建可视区域
+        // 不换行：每行定高，用虚拟列表只构建可视区域；横向滚动由中间层承担
         let body = if !self.wrap {
             let sizes = Rc::new(vec![size(px(1.), LINE_HEIGHT); self.lines.len()]);
             let on_mouse_down = cx.listener(|this, _, window, cx| {
@@ -497,38 +574,68 @@ impl Render for LogBody {
                 .on_mouse_up(MouseButton::Left, on_mouse_up)
                 .on_key_down(on_key_down)
                 .child(
-                    v_virtual_list(
-                        cx.entity(),
-                        "log-lines",
-                        sizes,
-                        |this, range, _, cx| {
-                            let start = range.start;
-                            let selected = this.selection.is_some();
-                            this.lines[range]
-                                .iter()
-                                .enumerate()
-                                .map(|(offset, entry)| {
-                                    let index = start + offset;
-                                    let on_down =
-                                        cx.listener(move |this, event: &MouseDownEvent, window, cx| {
-                                            this.on_line_mouse_down(index, event, window, cx);
-                                        });
-                                    let on_up = cx.listener(move |this, event: &MouseUpEvent, _, cx| {
-                                        this.on_line_mouse_up(index, event, cx);
-                                    });
-                                    render_line(index, entry, selected)
-                                        .h(LINE_HEIGHT)
-                                        .pl_2()
-                                        .whitespace_nowrap()
-                                        .on_mouse_down(MouseButton::Left, on_down)
-                                        .on_mouse_up(MouseButton::Left, on_up)
-                                })
-                                .collect()
-                        },
-                    )
-                    .track_scroll(&self.scroll),
+                    // 中间层：横向滚动容器，跟踪独立的横向句柄；restrict_scroll_to_axis
+                    // 把滚动锁在手势轴向上，纵向滚轮不会串成横向偏移
+                    div()
+                        .id("log-h-scroll")
+                        .test_support()
+                        .size_full()
+                        .overflow_x_scroll()
+                        .restrict_scroll_to_axis()
+                        .track_scroll(&self.h_scroll)
+                        .child(
+                            // 最内层：高宽都撑满、但宽度不小于内容宽。有长行时虚拟列表
+                            // 以为自己有「内容宽」那么宽，行不再被裁成视口宽；没有长行时
+                            // min_w 不起作用，与普通全宽容器完全一致
+                            div()
+                                .id("log-lines-width")
+                                .test_support()
+                                .size_full()
+                                .min_w(self.content_width())
+                                .child(
+                                    v_virtual_list(
+                                        cx.entity(),
+                                        "log-lines",
+                                        sizes,
+                                        |this, range, _, cx| {
+                                            let start = range.start;
+                                            let selected = this.selection.is_some();
+                                            this.lines[range]
+                                                .iter()
+                                                .enumerate()
+                                                .map(|(offset, entry)| {
+                                                    let index = start + offset;
+                                                    let on_down = cx.listener(
+                                                        move |this,
+                                                              event: &MouseDownEvent,
+                                                              window,
+                                                              cx| {
+                                                            this.on_line_mouse_down(
+                                                                index, event, window, cx,
+                                                            );
+                                                        },
+                                                    );
+                                                    let on_up = cx.listener(
+                                                        move |this, event: &MouseUpEvent, _, cx| {
+                                                            this.on_line_mouse_up(index, event, cx);
+                                                        },
+                                                    );
+                                                    render_line(index, entry, selected)
+                                                        .h(LINE_HEIGHT)
+                                                        .pl_2()
+                                                        .whitespace_nowrap()
+                                                        .on_mouse_down(MouseButton::Left, on_down)
+                                                        .on_mouse_up(MouseButton::Left, on_up)
+                                                })
+                                                .collect()
+                                        },
+                                    )
+                                    .track_scroll(&self.scroll),
+                                ),
+                        ),
                 )
                 .vertical_scrollbar(&self.scroll)
+                .horizontal_scrollbar(&self.h_scroll)
         } else {
             // 换行：行高不定，退回普通滚动容器，并与不换行模式共用同一个滚动句柄和滚动条挂法
             let on_mouse_down = cx.listener(|this, _, window, cx| {
