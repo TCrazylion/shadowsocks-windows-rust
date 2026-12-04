@@ -17,7 +17,7 @@ use rust_i18n::t;
 use tokio::sync::broadcast::error::RecvError;
 use tokio::sync::mpsc;
 
-use ss_core::config::GuiConfig;
+use ss_core::config::{GuiConfig, LogViewerConfig};
 use ss_core::controller::{AppHandle, Command, Event, OnlineConfigError, UpdateDownloadError};
 use ss_core::qrcode::QrPayloadKind;
 use ss_core::update::{Release, UpdateCheck, UpdateCheckError};
@@ -300,7 +300,10 @@ async fn handle_event(event: Event, cx: &mut AsyncApp) -> bool {
         }
         Event::QuitReady => {
             QUIT_READY.store(true, Ordering::SeqCst);
-            cx.update(|cx| cx.quit());
+            cx.update(|cx| {
+                save_log_window_geometry_on_quit(&model(), cx);
+                cx.quit();
+            });
             return true;
         }
     }
@@ -385,10 +388,18 @@ pub(crate) fn open_online_config_window(cx: &mut App) -> Option<AnyWindowHandle>
 }
 
 fn open_log_window(cx: &mut App) -> Option<AnyWindowHandle> {
+    // 恢复上次保存的日志窗口几何；显示器可见区域交给 sanitize 做位置校验。
+    // 从未保存过（宽或高为 0）时与历史默认几何完全一致。
+    let prefs = model().read(cx).app.snapshot().logViewer;
+    let displays: Vec<Bounds<Pixels>> = cx
+        .displays()
+        .iter()
+        .map(|display| display.visible_bounds())
+        .collect();
     open_window(
         cx,
         WindowKind::Log,
-        log_window_options(),
+        log_window_options(&prefs, &displays),
         |app, _, window, cx| cx.new(|cx| LogWindow::new(app, window, cx)),
     )
 }
@@ -419,13 +430,21 @@ fn open_window<V: Render>(
     }
 
     let app = model.read(cx).app.clone();
+    // 日志窗口关窗前要经关窗回调保存几何：clone 一份句柄给它（回调要求 'static）
+    let close_app = app.clone();
     match gpui_kit::open_window(options, cx, |window, cx| build(app, model.clone(), window, cx)) {
         Ok((handle, _)) => {
             // 拦截系统关窗请求：回调恒为「标记移除并返回 false」，让平台窗口对象
             // 在原生窗口销毁前由 gpui 的移除路径（下一帧）释放，不放行默认销毁。
             // 唯一注册点：八个窗口的关窗行为必须一致，退出路径不走这里。
             let _ = handle.update(cx, |_, window, cx| {
-                window.on_window_should_close(cx, |window, _cx| {
+                // move：回调要求 'static，close_app 必须按值捕获
+                window.on_window_should_close(cx, move |window, _cx| {
+                    // 日志窗口关闭前保存当前几何与最大化状态（对应 C#
+                    // LogForm_FormClosing），必须在 remove_window() 之前；其他窗口不受影响
+                    if kind == WindowKind::Log {
+                        save_log_window_geometry(&close_app, window);
+                    }
                     window.remove_window();
                     false
                 })
@@ -440,6 +459,33 @@ fn open_window<V: Render>(
             tracing::error!("failed to open window: {e}");
             None
         }
+    }
+}
+
+/// 日志窗口关闭时读取当前几何与最大化状态，合并进当前配置后经
+/// `Command::SaveLogViewerConfig` 持久化（对应 C# `LogForm_FormClosing`）。
+/// 最大化时 `WindowBounds::Maximized` 携带的即还原后的非最大化几何
+/// （Windows 实现取自 `GetWindowPlacement` 的 `rcNormalPosition`）。
+fn save_log_window_geometry(app: &AppHandle, window: &Window) {
+    let mut prefs = app.snapshot().logViewer;
+    let bounds = window.window_bounds().get_bounds();
+    prefs.left = bounds.origin.x.as_f32() as i32;
+    prefs.top = bounds.origin.y.as_f32() as i32;
+    prefs.width = bounds.size.width.as_f32();
+    prefs.height = bounds.size.height.as_f32();
+    prefs.maximized = window.is_maximized();
+    app.send(Command::SaveLogViewerConfig(prefs));
+}
+
+/// 应用退出（`Event::QuitReady`）前日志窗口若还开着，补存一次几何：
+/// 托盘「退出」不经过关窗回调，不补存则「开着日志窗口退出」永远记不住
+/// 位置。与关窗回调共用 [`save_log_window_geometry`]，其他窗口不受影响；
+/// 窗口已被手动关闭时句柄升级失败，静默跳过。
+/// model 由调用方传入（生产传全局 [`model`]，无头测试传局部 AppModel）。
+pub(crate) fn save_log_window_geometry_on_quit(model: &Entity<AppModel>, cx: &mut App) {
+    let app = model.read(cx).app.clone();
+    if let Some(handle) = model.read(cx).handle(WindowKind::Log) {
+        let _ = handle.update(cx, |_, window, _| save_log_window_geometry(&app, window));
     }
 }
 
@@ -983,13 +1029,92 @@ pub fn update_window_options() -> WindowOptions {
     )
 }
 
-pub fn log_window_options() -> WindowOptions {
-    titled_window_options(
+/// 日志窗口默认位置与大小（从未保存过几何时使用，与历史行为一致）。
+const LOG_WINDOW_DEFAULT_BOUNDS: Bounds<Pixels> = Bounds {
+    origin: Point {
+        x: px(320.),
+        y: px(180.),
+    },
+    size: Size {
+        width: px(860.),
+        height: px(640.),
+    },
+};
+
+/// 日志窗口最小尺寸（与历史 `window_min_size` 一致）。
+const LOG_WINDOW_MIN_SIZE: Size<Pixels> = Size {
+    width: px(600.),
+    height: px(360.),
+};
+
+/// 日志窗口选项：保存过几何就恢复位置与大小，`maximized` 为真则以最大化打开；
+/// 从未保存（宽或高为 0）时与历史行为完全一致。
+pub fn log_window_options(prefs: &LogViewerConfig, displays: &[Bounds<Pixels>]) -> WindowOptions {
+    let mut options = titled_window_options(
         t!("log.title").to_string(),
-        point(px(320.), px(180.)),
-        size(px(860.), px(640.)),
-        size(px(600.), px(360.)),
-    )
+        LOG_WINDOW_DEFAULT_BOUNDS.origin,
+        LOG_WINDOW_DEFAULT_BOUNDS.size,
+        LOG_WINDOW_MIN_SIZE,
+    );
+    if let Some(bounds) = sanitize_window_bounds(prefs, displays) {
+        options.window_bounds = Some(if prefs.maximized {
+            WindowBounds::Maximized(bounds)
+        } else {
+            WindowBounds::Windowed(bounds)
+        });
+    }
+    options
+}
+
+/// 校验保存的日志窗口几何（纯函数，显示器可见区域由调用方传入，便于单测）。
+///
+/// - 从未保存（宽或高为 0）→ `None`，调用方沿用默认几何；
+/// - 位置：保存的矩形与任一显示器可见区域求交，可见部分宽和高都 ≥ 100px
+///   才沿用保存位置，否则回默认位置；大小不受位置校验影响；
+/// - 大小：夹在最小尺寸与显示器可见区域之间（多显示器取最大；没有显示器
+///   信息时不设上限）。
+pub fn sanitize_window_bounds(
+    saved: &LogViewerConfig,
+    displays: &[Bounds<Pixels>],
+) -> Option<Bounds<Pixels>> {
+    const MIN_VISIBLE: f32 = 100.0;
+
+    if saved.width == 0.0 || saved.height == 0.0 {
+        return None;
+    }
+    let saved_bounds = Bounds {
+        origin: point(px(saved.left as f32), px(saved.top as f32)),
+        size: size(px(saved.width), px(saved.height)),
+    };
+    let position_visible = displays.iter().any(|display| {
+        let visible = saved_bounds.intersect(display);
+        visible.size.width.as_f32() >= MIN_VISIBLE && visible.size.height.as_f32() >= MIN_VISIBLE
+    });
+    let origin = if position_visible {
+        saved_bounds.origin
+    } else {
+        LOG_WINDOW_DEFAULT_BOUNDS.origin
+    };
+    let max_width = displays
+        .iter()
+        .map(|display| display.size.width.as_f32())
+        .fold(0.0_f32, f32::max);
+    let max_height = displays
+        .iter()
+        .map(|display| display.size.height.as_f32())
+        .fold(0.0_f32, f32::max);
+    let mut width = saved.width.max(LOG_WINDOW_MIN_SIZE.width.as_f32());
+    let mut height = saved.height.max(LOG_WINDOW_MIN_SIZE.height.as_f32());
+    if max_width > 0.0 {
+        width = width.min(max_width.max(LOG_WINDOW_MIN_SIZE.width.as_f32()));
+    }
+    if max_height > 0.0 {
+        height = height.min(max_height.max(LOG_WINDOW_MIN_SIZE.height.as_f32()));
+    }
+    Some(Bounds {
+        origin,
+        size: size(px(width), px(height)),
+    })
 }
 
 pub fn hotkey_window_options() -> WindowOptions {
@@ -1017,4 +1142,119 @@ pub fn about_window_options() -> WindowOptions {
         size(px(500.), px(380.)),
         size(px(440.), px(340.)),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    // 不能 `use super::*`：bridge.rs 顶部的 `gpui_kit::*` 会把 GPUI 自己的
+    // `#[test]` 宏带进作用域，与内置 `#[test]` 相互展开直至递归上限
+    // （同 ui_tests.rs 顶部的说明）。
+    use super::{
+        log_window_options, sanitize_window_bounds, LOG_WINDOW_DEFAULT_BOUNDS,
+        LOG_WINDOW_MIN_SIZE,
+    };
+    use gpui_kit::{point, px, size, Bounds, Pixels, WindowBounds};
+    use ss_core::config::LogViewerConfig;
+
+    fn display(origin_xy: (f32, f32), size_wh: (f32, f32)) -> Bounds<Pixels> {
+        Bounds {
+            origin: point(px(origin_xy.0), px(origin_xy.1)),
+            size: size(px(size_wh.0), px(size_wh.1)),
+        }
+    }
+
+    fn saved(left: i32, top: i32, width: f32, height: f32) -> LogViewerConfig {
+        LogViewerConfig {
+            left,
+            top,
+            width,
+            height,
+            ..Default::default()
+        }
+    }
+
+    fn rect_of(bounds: &Bounds<Pixels>) -> (f32, f32, f32, f32) {
+        (
+            bounds.origin.x.as_f32(),
+            bounds.origin.y.as_f32(),
+            bounds.size.width.as_f32(),
+            bounds.size.height.as_f32(),
+        )
+    }
+
+    /// 1920×1080 单显示器（原点在屏幕左上角）。
+    fn one_display() -> Vec<Bounds<Pixels>> {
+        vec![display((0., 0.), (1920., 1080.))]
+    }
+
+    #[test]
+    fn saved_bounds_on_screen_are_kept() {
+        let bounds = sanitize_window_bounds(&saved(100, 200, 800., 600.), &one_display())
+            .expect("valid saved bounds");
+        assert_eq!(rect_of(&bounds), (100., 200., 800., 600.));
+    }
+
+    #[test]
+    fn offscreen_saved_bounds_fall_back_to_default_position_keep_size() {
+        let bounds =
+            sanitize_window_bounds(&saved(-5000, -3000, 800., 600.), &one_display())
+                .expect("size still adopted");
+        assert_eq!(rect_of(&bounds), (320., 180., 800., 600.));
+    }
+
+    #[test]
+    fn barely_visible_saved_bounds_fall_back_to_default_position() {
+        // x 方向只露出 40px（< 100px）：位置回默认，大小仍采用
+        let bounds = sanitize_window_bounds(&saved(1880, 100, 800., 600.), &one_display())
+            .expect("size still adopted");
+        assert_eq!(rect_of(&bounds), (320., 180., 800., 600.));
+    }
+
+    #[test]
+    fn saved_size_is_clamped_to_min_and_display() {
+        // 过小 → 夹到最小尺寸；位置可见部分 100×100 ≥ 100px，位置保留
+        let small = sanitize_window_bounds(&saved(100, 100, 100., 100.), &one_display())
+            .expect("valid saved bounds");
+        assert_eq!(rect_of(&small), (100., 100., 600., 360.));
+        // 过大 → 夹到显示器可见区域
+        let large = sanitize_window_bounds(&saved(0, 0, 5000., 3000.), &one_display())
+            .expect("valid saved bounds");
+        assert_eq!(rect_of(&large), (0., 0., 1920., 1080.));
+    }
+
+    #[test]
+    fn never_saved_returns_none() {
+        assert_eq!(sanitize_window_bounds(&saved(320, 180, 0., 0.), &one_display()), None);
+        assert_eq!(sanitize_window_bounds(&LogViewerConfig::default(), &[]), None);
+    }
+
+    /// 从未保存时（默认配置 + 空显示器）与历史行为完全一致；保存过则以
+    /// 保存值打开，maximized 时带 WindowBounds::Maximized。
+    #[test]
+    fn log_window_options_default_matches_legacy_and_saved_restores() {
+        let legacy = log_window_options(&LogViewerConfig::default(), &[]);
+        assert_eq!(
+            legacy.window_bounds,
+            Some(WindowBounds::Windowed(LOG_WINDOW_DEFAULT_BOUNDS))
+        );
+        assert_eq!(legacy.window_min_size, Some(LOG_WINDOW_MIN_SIZE));
+
+        let restored = log_window_options(&saved(50, 60, 900., 700.), &one_display());
+        assert_eq!(
+            restored.window_bounds,
+            Some(WindowBounds::Windowed(Bounds {
+                origin: point(px(50.), px(60.)),
+                size: size(px(900.), px(700.)),
+            }))
+        );
+
+        let maximized = log_window_options(
+            &LogViewerConfig {
+                maximized: true,
+                ..saved(50, 60, 900., 700.)
+            },
+            &one_display(),
+        );
+        assert!(matches!(maximized.window_bounds, Some(WindowBounds::Maximized(_))));
+    }
 }

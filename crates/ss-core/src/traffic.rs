@@ -8,7 +8,8 @@ pub const TRAFFIC_WINDOW: usize = 60;
 /// 纵轴最小刻度（字节/秒），对应 C# 的 minScale
 pub const MIN_AXIS_MAX: f64 = 50.;
 
-const UNITS: [&str; 5] = ["B", "KB", "MB", "GB", "TB"];
+/// 1024 进制单位名（与 C# `Util.FormatBytes` 的单位一致，KiB/MiB/… 名实相符）
+const UNITS: [&str; 7] = ["B", "KiB", "MiB", "GiB", "TiB", "PiB", "EiB"];
 
 /// inbound = 下载（rx），outbound = 上传（tx）
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -136,24 +137,55 @@ pub fn scale_bytes(bytes: f64) -> (f64, &'static str) {
     (value, UNITS[unit])
 }
 
-/// 字节数 → 人可读的近似值（如 `1.2 GB`）。
+/// 字节数 → 人可读值，档位与小数位逐分支照搬 C# `Util.FormatBytes`
+/// （1024 进制，数值与单位之间不留空格，如 `115.5KiB`、`1.166MiB`）。
 pub fn format_bytes(bytes: u64) -> String {
-    let (value, unit) = scale_bytes(bytes as f64);
-    if unit == "B" {
-        format!("{bytes} B")
+    const K: u64 = 1024;
+    const M: u64 = K * 1024;
+    const G: u64 = M * 1024;
+    const T: u64 = G * 1024;
+    const P: u64 = T * 1024;
+    const E: u64 = P * 1024;
+
+    // (数值, 小数位数, 单位名)：与 C# FormatBytes 各分支一一对应
+    let (value, digits, unit) = if bytes >= P * 990 {
+        (bytes as f64 / E as f64, 5, "EiB")
+    } else if bytes >= T * 990 {
+        (bytes as f64 / P as f64, 5, "PiB")
+    } else if bytes >= G * 990 {
+        (bytes as f64 / T as f64, 5, "TiB")
+    } else if bytes >= M * 990 {
+        (bytes as f64 / G as f64, 4, "GiB")
+    } else if bytes >= M * 100 {
+        (bytes as f64 / M as f64, 1, "MiB")
+    } else if bytes >= M * 10 {
+        (bytes as f64 / M as f64, 2, "MiB")
+    } else if bytes >= K * 990 {
+        (bytes as f64 / M as f64, 3, "MiB")
+    } else if bytes > K * 2 {
+        (bytes as f64 / K as f64, 1, "KiB")
     } else {
-        format!("{value:.1} {unit}")
-    }
+        return format!("{bytes}B");
+    };
+    format!("{value:.digits$}{unit}")
 }
 
-/// 速率（字节/秒）→ 人可读的近似值（如 `12.34 KB/s`）。
+/// 速率（字节/秒）→ 人可读值（如 `12.34KiB/s`、`512B/s`）：
+/// 数值最多两位小数并去掉尾零（同 C# `FormatBandwidth` 的 `0.##` 格式），不留空格。
 pub fn format_rate(bytes_per_sec: u64) -> String {
     let (value, unit) = scale_bytes(bytes_per_sec as f64);
     if unit == "B" {
-        format!("{bytes_per_sec} B/s")
-    } else {
-        format!("{value:.2} {unit}/s")
+        return format!("{bytes_per_sec}{unit}/s");
     }
+    // 最多两位小数，去掉尾零与小数点：1.50 → 1.5，2.00 → 2
+    let mut text = format!("{value:.2}");
+    while text.ends_with('0') {
+        text.pop();
+    }
+    if text.ends_with('.') {
+        text.pop();
+    }
+    format!("{text}{unit}/s")
 }
 
 #[cfg(test)]
@@ -261,30 +293,60 @@ mod tests {
         assert_eq!((step1, cur), (1024.0 * 31.0 / 32.0, MIN_AXIS_MAX));
     }
 
+    /// 档位与小数位逐分支对照 C# `Util.FormatBytes`（含每个档位的边界值）。
     #[test]
-    fn format_bytes_preserves_existing_output() {
+    fn format_bytes_matches_csharp_tiers() {
+        const K: u64 = 1024;
+        const M: u64 = K * 1024;
+        const G: u64 = M * 1024;
+        const T: u64 = G * 1024;
+        const P: u64 = T * 1024;
+        const E: u64 = P * 1024;
+        // 990/1024 = 0.966796875（各高档位边界共用这个换算值）
         assert_eq!(
             [
                 format_bytes(0),
-                format_bytes(1023),
-                format_bytes(1024),
-                format_bytes(329_898_119),
-                format_bytes(1u64 << 40),
+                format_bytes(K * 2),      // = K*2：C# 是严格大于，仍归 B
+                format_bytes(K * 2 + 1),  // KiB 下界，F1
+                format_bytes(118_272),    // 115.5KiB
+                format_bytes(K * 990),    // MiB 下界，F3：0.967
+                format_bytes(M * 10),     // F2 下界：10.00
+                format_bytes(M * 100),    // F1 下界：100.0
+                format_bytes(M * 990),    // GiB 下界，F4：0.9668
+                format_bytes(G * 990),    // TiB 下界，F5：0.96680
+                format_bytes(T * 990),    // PiB 下界，F5：0.96680
+                format_bytes(P * 990),    // EiB 下界，F5：0.96680
+                format_bytes(E),          // 恰好 1 EiB
             ],
-            ["0 B", "1023 B", "1.0 KB", "314.6 MB", "1.0 TB"]
+            [
+                "0B",
+                "2048B",
+                "2.0KiB",
+                "115.5KiB",
+                "0.967MiB",
+                "10.00MiB",
+                "100.0MiB",
+                "0.9668GiB",
+                "0.96680TiB",
+                "0.96680PiB",
+                "0.96680EiB",
+                "1.00000EiB",
+            ]
         );
     }
 
+    /// 速率单位用新表，最多两位小数并去掉尾零（同 C# `FormatBandwidth` 的 `0.##`）。
     #[test]
-    fn format_rate_formats_units_with_two_decimals() {
+    fn format_rate_matches_csharp_style() {
         assert_eq!(
             [
                 format_rate(0),
                 format_rate(512),
                 format_rate(12_636),
                 format_rate(1_572_864),
+                format_rate(1_572_864 * 100),
             ],
-            ["0 B/s", "512 B/s", "12.34 KB/s", "1.50 MB/s"]
+            ["0B/s", "512B/s", "12.34KiB/s", "1.5MiB/s", "150MiB/s"]
         );
     }
 }

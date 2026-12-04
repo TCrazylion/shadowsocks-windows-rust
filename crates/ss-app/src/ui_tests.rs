@@ -17,7 +17,7 @@ use gpui_kit::prelude::*;
 use gpui_kit::test::TestWindowExt;
 use gpui_kit::{AnyWindowHandle, Entity, TestAppContext};
 
-use ss_core::config::{GuiConfig, HotkeyConfig, Server};
+use ss_core::config::{GuiConfig, HotkeyConfig, LogViewerConfig, Server};
 use ss_core::controller::{AppHandle, Command, CoreController};
 use ss_core::hotkey::{HotkeySlotStatus, validate_hotkey_config};
 
@@ -433,7 +433,7 @@ fn log_window_shows_new_lines_and_persists_preferences(cx: &mut TestAppContext) 
     let (handle, _view) = cx.update(|cx| {
         let app = app.clone();
         gpui_kit::open_window(
-            crate::bridge::log_window_options(),
+            crate::bridge::log_window_options(&LogViewerConfig::default(), &[]),
             cx,
             |window, cx| cx.new(|cx| LogWindow::new(app.clone(), window, cx)),
         )
@@ -489,7 +489,7 @@ fn log_window_title_shows_totals_and_refreshes_without_new_logs(cx: &mut TestApp
     let (handle, _view) = cx.update(|cx| {
         let app = app.clone();
         gpui_kit::open_window(
-            crate::bridge::log_window_options(),
+            crate::bridge::log_window_options(&LogViewerConfig::default(), &[]),
             cx,
             |window, cx| cx.new(|cx| LogWindow::new(app.clone(), window, cx)),
         )
@@ -531,7 +531,7 @@ fn log_window_chart_sits_below_the_log_body(cx: &mut TestAppContext) {
     let (handle, _view) = cx.update(|cx| {
         let app = app.clone();
         gpui_kit::open_window(
-            crate::bridge::log_window_options(),
+            crate::bridge::log_window_options(&LogViewerConfig::default(), &[]),
             cx,
             |window, cx| cx.new(|cx| LogWindow::new(app.clone(), window, cx)),
         )
@@ -562,7 +562,7 @@ fn log_window_layout_holds_at_the_minimum_size(cx: &mut TestAppContext) {
     let (_runtime, app) = start_controller(dir.path());
     cx.update(gpui_kit::init);
 
-    let mut options = crate::bridge::log_window_options();
+    let mut options = crate::bridge::log_window_options(&LogViewerConfig::default(), &[]);
     options.window_bounds = Some(gpui_kit::WindowBounds::Windowed(gpui_kit::Bounds::new(
         gpui_kit::point(gpui_kit::px(0.), gpui_kit::px(0.)),
         gpui_kit::size(gpui_kit::px(600.), gpui_kit::px(360.)),
@@ -602,7 +602,7 @@ fn log_window_splitter_can_be_dragged(cx: &mut TestAppContext) {
     let (handle, _view) = cx.update(|cx| {
         let app = app.clone();
         gpui_kit::open_window(
-            crate::bridge::log_window_options(),
+            crate::bridge::log_window_options(&LogViewerConfig::default(), &[]),
             cx,
             |window, cx| cx.new(|cx| LogWindow::new(app.clone(), window, cx)),
         )
@@ -649,7 +649,7 @@ fn log_window_auto_follows_bottom_and_pauses_on_scroll_up(cx: &mut TestAppContex
     let (handle, view) = cx.update(|cx| {
         let app = app.clone();
         gpui_kit::open_window(
-            crate::bridge::log_window_options(),
+            crate::bridge::log_window_options(&LogViewerConfig::default(), &[]),
             cx,
             |window, cx| cx.new(|cx| LogWindow::new(app.clone(), window, cx)),
         )
@@ -745,7 +745,7 @@ fn log_window_non_wrap_mode_shows_scrollbar(cx: &mut TestAppContext) {
     let (handle, view) = cx.update(|cx| {
         let app = app.clone();
         gpui_kit::open_window(
-            crate::bridge::log_window_options(),
+            crate::bridge::log_window_options(&LogViewerConfig::default(), &[]),
             cx,
             |window, cx| cx.new(|cx| LogWindow::new(app.clone(), window, cx)),
         )
@@ -814,7 +814,7 @@ fn log_window_wrap_mode_auto_follows_bottom_and_pauses_on_scroll_up(cx: &mut Tes
     let (handle, view) = cx.update(|cx| {
         let app = app.clone();
         gpui_kit::open_window(
-            crate::bridge::log_window_options(),
+            crate::bridge::log_window_options(&LogViewerConfig::default(), &[]),
             cx,
             |window, cx| cx.new(|cx| LogWindow::new(app.clone(), window, cx)),
         )
@@ -912,7 +912,7 @@ fn log_window_resize_preserves_follow_state(cx: &mut TestAppContext) {
     let (handle, view) = cx.update(|cx| {
         let app = app.clone();
         gpui_kit::open_window(
-            crate::bridge::log_window_options(),
+            crate::bridge::log_window_options(&LogViewerConfig::default(), &[]),
             cx,
             |window, cx| cx.new(|cx| LogWindow::new(app.clone(), window, cx)),
         )
@@ -1098,7 +1098,7 @@ fn windows_render_in_every_language(cx: &mut TestAppContext) {
     let (log, _log_view) = cx.update(|cx| {
         let app = app.clone();
         gpui_kit::open_window(
-            crate::bridge::log_window_options(),
+            crate::bridge::log_window_options(&LogViewerConfig::default(), &[]),
             cx,
             |window, cx| {
                 cx.new(|cx| LogWindow::new(app.clone(), window, cx))
@@ -1220,11 +1220,14 @@ fn online_config_bytes_and_expiry_are_human_readable() {
     use crate::windows::online_config_window::format_expiry;
     use ss_core::traffic::format_bytes;
 
-    assert_eq!(format_bytes(0), "0 B");
-    assert_eq!(format_bytes(1023), "1023 B");
-    assert_eq!(format_bytes(1024), "1.0 KB");
-    assert_eq!(format_bytes(329_898_119), "314.6 MB");
-    assert_eq!(format_bytes(1u64 << 40), "1.0 TB");
+    // 期望值随 A1 对齐 C# FormatBytes 的新档位（KiB/MiB、分段小数位）同步更新；
+    // 1024 在 C# 里仍归 B 档（KiB 档要求严格大于 K*2）
+    assert_eq!(format_bytes(0), "0B");
+    assert_eq!(format_bytes(1023), "1023B");
+    assert_eq!(format_bytes(1024), "1024B");
+    assert_eq!(format_bytes(329_898_119), "314.6MiB");
+    // 恰好 1 TiB：落在 G*990 分支（TiB，F5），不会到 GiB
+    assert_eq!(format_bytes(1u64 << 40), "1.00000TiB");
     assert!(format_expiry(1_700_000_000).is_some());
     assert_eq!(format_expiry(i64::MAX), None, "out of range is not a crash");
 }
@@ -1258,7 +1261,9 @@ fn online_config_source_lines_describe_every_status() {
     assert_eq!(shown_url, url);
     assert_eq!(status, "updated 3 server(s)");
     let traffic = traffic.unwrap();
-    assert!(traffic.starts_with("Used 1.0 KB / 2.0 MB left"), "{traffic}");
+    // 期望值随 A1 对齐 C# FormatBytes 的新档位同步更新：
+    // 1024 仍归 B 档（KiB 档要求严格大于 K*2），2MiB 落 F3 档 → 2.000MiB
+    assert!(traffic.starts_with("Used 1024B / 2.000MiB left"), "{traffic}");
     // 2023-11-14T22:13:20Z：本地日期只可能是 11-14 或 11-15
     assert!(traffic.ends_with("2023-11-14") || traffic.ends_with("2023-11-15"), "{traffic}");
 
@@ -2152,5 +2157,52 @@ fn about_window_renders_in_both_languages(cx: &mut TestAppContext) {
         .unwrap();
     }
     rust_i18n::set_locale("en");
+}
+
+/// 托盘「退出」不经过关窗回调：退出前的几何补存（`Event::QuitReady` →
+/// `save_log_window_geometry_on_quit`）必须把还开着的日志窗口几何写进配置，
+/// 否则「开着日志窗口退出」永远记不住位置。这里直接调 QuitReady 分支用的
+/// 同一个函数（不经 `cx.quit()`，那会终止测试应用）。
+/// 用局部 AppModel：`bridge::init` 登记的全局 `APP_MODEL` 是进程级 OnceLock，
+/// 进程里第二个调 init 的测试会拿到前一个（已结束）App 的 entity 而炸。
+#[gpui_kit::test]
+fn quit_save_preserves_open_log_window_geometry(cx: &mut TestAppContext) {
+    let _serial = serial();
+    let dir = tempfile::tempdir().unwrap();
+    let (_runtime, app) = start_controller(dir.path());
+    cx.update(gpui_kit::init);
+
+    // 从未保存过几何
+    assert_eq!(app.snapshot().logViewer.width, 0.0);
+
+    let bounds = cx.update(|cx| {
+        let model = cx.new(|cx| AppModel::new(app.clone(), cx));
+        let (opened, _view) = gpui_kit::open_window(
+            crate::bridge::log_window_options(&LogViewerConfig::default(), &[]),
+            cx,
+            |window, cx| cx.new(|cx| LogWindow::new(app.clone(), window, cx)),
+        )
+        .expect("open log window");
+        let mut bounds = None;
+        opened
+            .update(cx, |_, window, _| bounds = Some(window.bounds()))
+            .expect("log window is alive");
+        // 与 open_window 包装函数相同：把句柄登记进 model，退出补存按 kind 取用
+        model.update(cx, |m, _| m.set_handle(WindowKind::Log, Some(opened)));
+        crate::bridge::save_log_window_geometry_on_quit(&model, cx);
+        bounds.expect("window bounds")
+    });
+
+    // SaveLogViewerConfig 经控制器线程异步处理，等它生效
+    wait_until(|| {
+        let prefs = app.snapshot().logViewer;
+        prefs.width > 0.0 && prefs.height > 0.0
+    });
+    let prefs = app.snapshot().logViewer;
+    assert_eq!(prefs.width, bounds.size.width.as_f32());
+    assert_eq!(prefs.height, bounds.size.height.as_f32());
+    assert_eq!(prefs.left, bounds.origin.x.as_f32() as i32);
+    assert_eq!(prefs.top, bounds.origin.y.as_f32() as i32);
+    assert!(!prefs.maximized);
 }
 

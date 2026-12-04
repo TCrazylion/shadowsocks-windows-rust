@@ -184,14 +184,22 @@ impl Default for ForwardProxyConfig {
     }
 }
 
-/// 对应 `Model/LogViewerConfig.cs`（仅保留布尔项；字体/颜色由本程序 GUI 自理，
-/// 旧文件中的对应字段反序列化时忽略）。
+/// 对应 `Model/LogViewerConfig.cs`（仅保留布尔项与日志窗口几何；字体/颜色由
+/// 本程序 GUI 自理，旧文件中的对应字段反序列化时忽略）。
+///
+/// 几何字段为本程序新增：`left`/`top`/`width`/`height`/`maximized`，默认
+/// 0/0/0/0/false，宽或高为 0 表示从未保存过窗口位置。旧配置文件里残留的
+/// `toolbarShown` 键会被反序列化忽略（未开 `deny_unknown_fields`），不影响加载。
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct LogViewerConfig {
     pub topMost: bool,
     pub wrapText: bool,
-    pub toolbarShown: bool,
+    pub left: i32,
+    pub top: i32,
+    pub width: f32,
+    pub height: f32,
+    pub maximized: bool,
 }
 
 // ---------------------------------------------------------------------------
@@ -570,6 +578,8 @@ mod tests {
         let cfg: GuiConfig = serde_json::from_str(json).unwrap();
         assert!(cfg.enabled);
         assert!(cfg.logViewer.topMost);
+        // 旧文件含已删掉的 toolbarShown、不含几何字段：能加载且几何回到从未保存的默认值
+        assert_eq!((cfg.logViewer.left, cfg.logViewer.width), (0, 0.0));
         let s = &cfg.configs[0];
         assert_eq!(s.server, "192.168.100.1");
         assert_eq!(s.server_port, 8888);

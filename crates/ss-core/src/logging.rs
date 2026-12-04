@@ -130,6 +130,9 @@ fn backup_path(path: &Path) -> PathBuf {
     PathBuf::from(os)
 }
 
+/// `init` 时登记的进程级句柄，供 [`clear_log_file`] 截断当前文件、删除备份。
+static LOG_WRITER: std::sync::OnceLock<Arc<LogWriter>> = std::sync::OnceLock::new();
+
 /// 追加写入文件的 writer（超过上限时自动轮转，只保留一份 `.1` 备份）。
 struct LogWriter {
     inner: Mutex<LogFile>,
@@ -163,6 +166,39 @@ impl LogWriter {
     fn write_line(&self, line: &str) {
         if let Ok(mut guard) = self.inner.lock() {
             guard.write_line(line);
+        }
+    }
+
+    /// 清空：当前文件截断为 0 字节，删除轮转备份（不存在视为成功）。
+    ///
+    /// Windows 上 append 句柄没有截断权限（`set_len` 需要写数据访问权），
+    /// 与 [`LogFile::rotate`] 一致：先关闭句柄，再对同一路径以 write+truncate
+    /// 重开——文件原地清零、新句柄写位置从头开始，路径不变，后续日志继续
+    /// 写进同一个文件且从文件头落笔，不会出现前导空字节。重开失败时按
+    /// rotate 的既有降级方式置 `file = None` 并把错误返回给调用方。
+    fn clear(&self) -> std::io::Result<()> {
+        let mut guard = self
+            .inner
+            .lock()
+            .map_err(|_| std::io::Error::other("log writer lock poisoned"))?;
+        if guard.file.is_none() {
+            return Err(std::io::Error::other("log file is not open"));
+        }
+        guard.file.take();
+        let reopened = OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .open(&guard.path);
+        guard.file = Some(reopened.map_err(|e| {
+            std::io::Error::new(e.kind(), format!("failed to reopen log file: {e}"))
+        })?);
+        guard.written = 0;
+        let backup = backup_path(&guard.path);
+        match std::fs::remove_file(&backup) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(e),
         }
     }
 }
@@ -334,6 +370,8 @@ pub fn init(dir: &Path, verbose: bool) -> Arc<LogBuffer> {
             log_dir.join("shadowsocks.log"),
             MAX_LOG_FILE_BYTES,
         ));
+        // 登记 clear_log_file 用的进程级句柄；重复 init 时注册失败无害（首个生效）
+        let _ = LOG_WRITER.set(writer.clone());
         if !writer.is_open() {
             // 目录不可用时仅保留内存缓冲；这条提示本身也只能进缓冲
             buffer.push(LogEntry {
@@ -372,6 +410,16 @@ pub fn init(dir: &Path, verbose: bool) -> Arc<LogBuffer> {
         buffer
     })
     .clone()
+}
+
+/// 清空日志文件：当前 `shadowsocks.log` 截断为 0 字节，删除轮转备份
+/// `shadowsocks.log.1`（不存在视为成功）。日志路径不变，之后的日志继续
+/// 写进同一个文件、从文件头开始。日志系统尚未 `init` 时返回 `Err`。
+pub fn clear_log_file() -> std::io::Result<()> {
+    let writer = LOG_WRITER
+        .get()
+        .ok_or_else(|| std::io::Error::other("logging not initialized"))?;
+    writer.clear()
 }
 
 #[cfg(test)]
@@ -430,6 +478,32 @@ mod tests {
     #[test]
     fn set_verbose_without_init_is_harmless() {
         set_verbose(true);
+    }
+
+    /// 清空：当前文件长度归零、备份被删；之后再写一行，内容恰好是那一行
+    /// （从文件头写起，没有前导空字节）。
+    /// 直接构造 `LogWriter` 测 `clear()`、不经过全局句柄：同进程的 lib 测试
+    /// （controller 的测试 fixture 会 `logging::init`）会把 `LOG_WRITER` 抢先
+    /// 登记走，走公开入口会随测试执行顺序时好时坏。
+    #[test]
+    fn clear_log_writer_truncates_current_and_removes_backup() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let log_path = dir.path().join("shadowsocks.log");
+        let backup = dir.path().join("shadowsocks.log.1");
+        let writer = LogWriter::open(log_path.clone(), MAX_LOG_FILE_BYTES);
+
+        std::fs::write(&backup, b"stale rotation backup").expect("seed backup");
+        writer.write_line("line-01");
+        writer.write_line("line-02");
+
+        writer.clear().expect("clear");
+
+        assert_eq!(std::fs::metadata(&log_path).expect("meta").len(), 0);
+        assert!(!backup.exists(), "backup should be removed");
+
+        writer.write_line("fresh-line");
+        let content = std::fs::read_to_string(&log_path).expect("read after clear");
+        assert_eq!(content, "fresh-line\n");
     }
 
     #[test]
