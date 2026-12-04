@@ -30,6 +30,10 @@ chrono.workspace = true
 
 winreg.workspace = true
 
+[build-dependencies]
+# 窗口类图标：把 assets/shadowsocks.ico 以资源 ID 1 嵌进主程序（见 build.rs）
+embed-resource = "3"
+
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.59", features = [
     "Win32_Foundation",

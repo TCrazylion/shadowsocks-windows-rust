@@ -7805,6 +7805,7 @@ name = "ss-app"
 version = "0.4.3"
 dependencies = [
  "chrono",
+ "embed-resource",
  "gpui-kit",
  "image",
  "raw-window-handle",

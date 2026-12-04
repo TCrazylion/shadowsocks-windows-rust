@@ -1257,4 +1257,27 @@ mod tests {
         );
         assert!(matches!(maximized.window_bounds, Some(WindowBounds::Maximized(_))));
     }
+
+    /// gpui 启动时从主模块加载资源 ID 为 1 的图标作为窗口类图标（任务栏、Alt+Tab 都取它），
+    /// 缺失时回落成系统默认的空白图标；由 build.rs 负责把它嵌进本包的可执行文件。
+    #[test]
+    fn host_module_carries_the_window_class_icon() {
+        use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            LoadImageW, IMAGE_ICON, LR_DEFAULTSIZE, LR_SHARED,
+        };
+
+        let module = unsafe { GetModuleHandleW(std::ptr::null()) };
+        let icon = unsafe {
+            LoadImageW(
+                module,
+                1 as _,
+                IMAGE_ICON,
+                0,
+                0,
+                LR_DEFAULTSIZE | LR_SHARED,
+            )
+        };
+        assert!(!icon.is_null(), "icon resource #1 missing from the host module");
+    }
 }
