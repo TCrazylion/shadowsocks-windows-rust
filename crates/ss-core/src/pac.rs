@@ -51,14 +51,44 @@ pub fn touch_pac_files(dir: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
-/// 对应 `PACDaemon::GetPACContent`：读取 pac.txt（缺失则重新生成）。
+/// 对应 .NET `StreamReader(fs, Encoding.UTF8)`：读出的文本不带开头的 UTF-8 BOM。
+/// `pac.txt` / `user-rule.txt` 常被编辑器存成带 BOM 的 UTF-8；`read_to_string`
+/// 不剥离 BOM，`str::trim` 也不把它当空白。
+fn read_text(path: &Path) -> std::io::Result<String> {
+    let text = std::fs::read_to_string(path)?;
+    Ok(match text.strip_prefix('\u{feff}') {
+        Some(rest) => rest.to_string(),
+        None => text,
+    })
+}
+
+/// 读盘上的 pac.txt：`Ok(Some(..))` 有内容；`Ok(None)` 缺失或为空，需要生成；
+/// `Err` 是文件存在但读不出来（不是 UTF-8 等），只能另给默认内容、不能覆盖。
+fn read_pac_file(path: &Path) -> std::io::Result<Option<String>> {
+    match read_text(path) {
+        Ok(content) if !content.trim().is_empty() => Ok(Some(content)),
+        Ok(_) => Ok(None),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+/// 对应 `PACDaemon::GetPACContent`：读取 pac.txt，缺失或为空时生成默认内容并落盘。
+/// 文件存在但读不出来时只在内存里用默认内容——C# 版从不覆盖已有的 pac.txt。
 pub fn pac_content(dir: &Path) -> String {
-    match std::fs::read_to_string(dir.join(PAC_FILE)) {
-        Ok(c) if !c.trim().is_empty() => c,
-        _ => {
+    match read_pac_file(&dir.join(PAC_FILE)) {
+        Ok(Some(content)) => content,
+        Ok(None) => {
             let content = generate_pac_content(&read_user_rules(dir));
             let _ = std::fs::write(dir.join(PAC_FILE), &content);
             content
+        }
+        Err(e) => {
+            tracing::warn!(
+                "failed to read {}: {e}; serving the default PAC without overwriting the file",
+                dir.join(PAC_FILE).display()
+            );
+            generate_pac_content(&read_user_rules(dir))
         }
     }
 }
@@ -74,7 +104,7 @@ pub fn generate_pac_content(userrules: &[String]) -> String {
 
 /// 对应 `GeositeUpdater::ProcessUserRules`：过滤空行与 `!`/`[` 注释。
 pub fn read_user_rules(dir: &Path) -> Vec<String> {
-    let content = match std::fs::read_to_string(dir.join(USER_RULE_FILE)) {
+    let content = match read_text(&dir.join(USER_RULE_FILE)) {
         Ok(c) => c,
         Err(_) => return Vec::new(),
     };
@@ -102,12 +132,12 @@ pub fn generate_secret() -> String {
     url_token_encode(&buf)
 }
 
-/// 对应 C# `HttpServerUtility.UrlTokenEncode`：base64 去掉 `=` 填充，
-/// 末尾追加被去掉的填充字符个数。
+/// 对应 C# `HttpServerUtility.UrlTokenEncode`：URL-safe base64（`+` 写作 `-`、
+/// `/` 写作 `_`），去掉 `=` 填充后在末尾追加被去掉的填充字符个数。
 pub fn url_token_encode(data: &[u8]) -> String {
-    use base64::engine::general_purpose::STANDARD;
+    use base64::engine::general_purpose::URL_SAFE;
     use base64::Engine;
-    let b64 = STANDARD.encode(data);
+    let b64 = URL_SAFE.encode(data);
     let stripped = b64.trim_end_matches('=');
     let padding = b64.len() - stripped.len();
     format!("{stripped}{padding}")
@@ -224,6 +254,29 @@ fn replace_user_rules(pac_content: &str, userrules: &[String]) -> Option<String>
     ))
 }
 
+/// `user-rule.txt` 变化时把新规则合并进 pac.txt（对应 `MergeAndWritePACFile`），
+/// 返回是否写了盘。标准头部的 pac.txt 只换 `__USERRULES__`，其余重新生成；
+/// 读不出来的文件保持原样（同 [`pac_content`]）。
+fn merge_user_rules(pac_path: &Path, userrules: &[String]) -> bool {
+    let merged = match read_pac_file(pac_path) {
+        Ok(Some(current)) => replace_user_rules(&current, userrules)
+            .unwrap_or_else(|| generate_pac_content(userrules)),
+        Ok(None) => generate_pac_content(userrules),
+        Err(e) => {
+            tracing::warn!(
+                "failed to read {}: {e}; user rules were not merged into it",
+                pac_path.display()
+            );
+            return false;
+        }
+    };
+    if std::fs::write(pac_path, merged).is_err() {
+        tracing::error!("failed to write {}", pac_path.display());
+        return false;
+    }
+    true
+}
+
 /// 绑定一个 PAC 监听。通配 v6（共享模式的 `[::]`）走引擎 crate 的双栈绑定
 /// （`IPV6_V6ONLY = false`，与本地代理同一套实现，tokio 自身不暴露该选项）；
 /// 其余地址用标准监听。
@@ -296,13 +349,8 @@ async fn serve_loop(
                     if user_rules != last_user_rules {
                         tracing::info!("detected user rule file change, regenerating PAC file");
                         last_user_rules = user_rules.clone();
-                        let current = pac_content(&dir);
-                        let merged = replace_user_rules(&current, &user_rules)
-                            .unwrap_or_else(|| generate_pac_content(&user_rules));
-                        if std::fs::write(&pac_path, &merged).is_err() {
-                            tracing::error!("failed to write {}", pac_path.display());
-                        } else {
-                            // 同秒等长重写时 mtime 粒度可能一致，强制下面重读一次
+                        // 同秒等长重写时 mtime 粒度可能一致，强制下面重读一次
+                        if merge_user_rules(&pac_path, &user_rules) {
                             last_pac_stamp = None;
                         }
                     }
@@ -472,7 +520,8 @@ mod tests {
 
     #[test]
     fn url_token_encode_matches_csharp() {
-        // HttpServerUtility.UrlTokenEncode: 去 '=' 填充后追加填充个数
+        // HttpServerUtility.UrlTokenEncode: URL-safe 字母表，去 '=' 填充后追加填充个数
+        assert_eq!(url_token_encode(&[0xfb, 0xff, 0xbf]), "-_-_0"); // 标准 base64 为 "+/+/"
         assert_eq!(url_token_encode(b"abc"), "YWJj0"); // "YWJj" 无填充
         assert_eq!(url_token_encode(b"ab"), "YWI1"); // "YWI=" → "YWI" + "1"
         assert_eq!(url_token_encode(b"a"), "YQ2"); // "YQ==" → "YQ" + "2"
@@ -538,6 +587,51 @@ mod tests {
         .unwrap();
         let rules = read_user_rules(dir.path());
         assert_eq!(rules, ["||example.com^", "||b.com^"]);
+    }
+
+    #[test]
+    fn pac_content_strips_bom() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join(PAC_FILE), "\u{feff}var proxy = __PROXY__;").unwrap();
+        assert_eq!(pac_content(dir.path()), "var proxy = __PROXY__;");
+    }
+
+    #[test]
+    fn user_rules_strip_bom() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join(USER_RULE_FILE),
+            "\u{feff}! comment\n||example.com^\n",
+        )
+        .unwrap();
+        assert_eq!(read_user_rules(dir.path()), ["||example.com^"]);
+    }
+
+    #[test]
+    fn undecodable_pac_file_is_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let pac = dir.path().join(PAC_FILE);
+        // UTF-16 LE 的 "var"：不是合法 UTF-8
+        let utf16: &[u8] = b"\xff\xfe\x76\x00\x61\x00\x72\x00";
+        std::fs::write(&pac, utf16).unwrap();
+
+        let _ = pac_content(dir.path());
+        assert_eq!(std::fs::read(&pac).unwrap(), utf16);
+
+        // user-rule.txt 变化那条路径同样不写盘
+        merge_user_rules(&pac, &["||example.com^".to_string()]);
+        assert_eq!(std::fs::read(&pac).unwrap(), utf16);
+    }
+
+    #[test]
+    fn user_rule_change_is_merged_into_pac_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let pac = dir.path().join(PAC_FILE);
+        std::fs::write(&pac, generate_pac_content(&["||old.com^".to_string()])).unwrap();
+        merge_user_rules(&pac, &["||new.com^".to_string()]);
+        assert!(std::fs::read_to_string(&pac)
+            .unwrap()
+            .starts_with("var __USERRULES__ = [\n  \"||new.com^\"\n];"));
     }
 
     #[test]
