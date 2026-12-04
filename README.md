@@ -5,6 +5,8 @@
 
 使用 Rust 与 [GPUI (gpui-kit)](https://github.com/longbridge/gpui-kit) 重写的 Shadowsocks Windows 客户端，界面布局、交互逻辑与配置文件均参考并兼容 [shadowsocks-windows](https://github.com/shadowsocks/shadowsocks-windows)（C# 版 4.4.1.0），底层代理协议直接复用成熟的 [shadowsocks-rust](https://github.com/shadowsocks/shadowsocks-rust) 引擎。
 
+> **注意**：除基础功能外，本项目的很多功能尚未经过实际测试，可能存在问题，敬请知悉。
+
 ## 特性
 
 1. **系统代理管理**：支持禁用 / PAC 模式 / 全局模式，直接调用 Windows WinINET API（无需外部 `sysproxy.exe`），自动备份并在退出或崩溃重启后还原用户原有代理设置
@@ -158,7 +160,7 @@ cargo clippy --workspace --all-targets
 
 特别致谢以下项目使本项目得以实现：
 
-- **[shadowsocks-windows](https://github.com/shadowsocks/shadowsocks-windows)**（GPL-3.0）— 本项目的 C# 参考实现，界面交互设计、托盘图标素材与 `abp.js` PAC 模板均源自该项目
+- **[shadowsocks-windows](https://github.com/shadowsocks/shadowsocks-windows)**（GPL-3.0）— 本项目的 C# 参考实现，界面交互设计、图标素材与 `abp.js` PAC 模板均源自该项目
 - **[shadowsocks-rust](https://github.com/shadowsocks/shadowsocks-rust)**（MIT）— 提供高性能、稳定的 Rust Shadowsocks 协议与本地代理引擎
 - **[gpui-kit](https://github.com/longbridge/gpui-kit)**（Apache-2.0）— 提供现代化的 GPUI 桌面界面与组件库
 

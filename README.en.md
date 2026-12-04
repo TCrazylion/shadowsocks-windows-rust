@@ -5,6 +5,8 @@
 
 A Windows Shadowsocks client rewritten in Rust with [GPUI (gpui-kit)](https://github.com/longbridge/gpui-kit). Its UI layout, behavior, and `gui-config.json` format are modeled after and compatible with [shadowsocks-windows](https://github.com/shadowsocks/shadowsocks-windows) (C# 4.4.1.0), while reusing the battle-tested [shadowsocks-rust](https://github.com/shadowsocks/shadowsocks-rust) engine for all proxy protocols.
 
+> **Note**: Many features beyond the basics have not been tested in practice and may have issues. Please keep this in mind.
+
 ## Features
 
 1. **System proxy management**: Disable / PAC / Global modes using native Windows WinINET APIs directly (no external `sysproxy.exe`), with automatic backup and crash-safe restoration of prior user settings
@@ -158,7 +160,7 @@ Licensed under the [GNU General Public License v3.0 (GPL-3.0)](LICENSE).
 
 Special thanks to the projects that made this client possible:
 
-- **[shadowsocks-windows](https://github.com/shadowsocks/shadowsocks-windows)** (GPL-3.0) — The C# reference implementation; UI conventions, tray icon assets, and the `abp.js` PAC template derive from this project
+- **[shadowsocks-windows](https://github.com/shadowsocks/shadowsocks-windows)** (GPL-3.0) — The C# reference implementation; UI conventions, icon assets, and the `abp.js` PAC template derive from this project
 - **[shadowsocks-rust](https://github.com/shadowsocks/shadowsocks-rust)** (MIT) — Provides the fast, reliable Rust Shadowsocks protocol and local proxy engine
 - **[gpui-kit](https://github.com/longbridge/gpui-kit)** (Apache-2.0) — Powers the native GPUI desktop interface and UI components
 
