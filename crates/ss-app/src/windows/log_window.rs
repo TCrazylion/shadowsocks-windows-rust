@@ -13,7 +13,6 @@ use std::time::Duration;
 #[cfg(test)]
 use std::cell::Cell;
 
-use gpui_kit::base::test_support::Observed;
 use gpui_kit::base::v_virtual_list;
 use gpui_kit::component::menu::ContextMenuExt;
 use gpui_kit::component::{h_flex, v_flex};
@@ -626,6 +625,7 @@ impl Render for LogBody {
                                                         .whitespace_nowrap()
                                                         .on_mouse_down(MouseButton::Left, on_down)
                                                         .on_mouse_up(MouseButton::Left, on_up)
+                                                        .test_support()
                                                 })
                                                 .collect()
                                         },
@@ -679,6 +679,7 @@ impl Render for LogBody {
                                     .py(px(2.))
                                     .on_mouse_down(MouseButton::Left, on_down)
                                     .on_mouse_up(MouseButton::Left, on_up)
+                                    .test_support()
                             }),
                         )),
                 )
@@ -707,10 +708,12 @@ fn level_color(level: Level) -> Hsla {
 
 /// 一行的公共样式：id、字体、字号、级别配色、选中高亮与显示文字；
 /// 行布局（定高 + 不换行 / 换行的内边距）由两种渲染分支各自补上。
-fn render_line(index: usize, entry: &LogEntry, selected: bool) -> Observed<Stateful<Div>> {
+///
+/// 观测登记（`.test_support()`）不在这里做，由两个调用分支放在各自样式链的最末尾：
+/// 它的返回类型只在库的 `test-support` 特性下存在，写进本函数的签名会让 release 构建断掉。
+fn render_line(index: usize, entry: &LogEntry, selected: bool) -> Stateful<Div> {
     let mut line = div()
         .id(("log-line", index))
-        .test_support()
         .font_family(FONT)
         .text_size(px(12.))
         .text_color(level_color(entry.level));
