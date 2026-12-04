@@ -13,7 +13,9 @@ use std::time::Duration;
 #[cfg(test)]
 use std::cell::Cell;
 
+use gpui_kit::base::test_support::Observed;
 use gpui_kit::base::v_virtual_list;
+use gpui_kit::component::menu::ContextMenuExt;
 use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::checkbox::Checkbox;
@@ -35,6 +37,35 @@ const LINE_HEIGHT: Pixels = px(20.);
 const FONT: &str = "Consolas";
 /// 与环形缓冲上限一致
 const MAX_LINES: usize = 5000;
+
+// 日志正文的右键菜单动作（与键盘 Ctrl+C / Ctrl+A 走同一组方法）
+gpui_kit::actions!(ss_rust, [CopyLogSelection, SelectAllLogLines]);
+
+/// 级别缩写标签：日志行首固定 4 个字符的级别记号
+pub(crate) fn level_tag(level: Level) -> &'static str {
+    match level {
+        Level::TRACE => "TRAC",
+        Level::DEBUG => "DEBG",
+        Level::INFO => "INFO",
+        Level::WARN => "WARN",
+        Level::ERROR => "ERRO",
+    }
+}
+
+/// 一行的显示文字：`月日 时:分:秒.毫秒 [标签] 消息`；日期不足 10 个字符时省略月日段。
+pub(crate) fn line_text(entry: &LogEntry) -> String {
+    let date_part = if entry.date.len() >= 10 {
+        format!("{} ", &entry.date[5..])
+    } else {
+        String::new()
+    };
+    format!(
+        "{date_part}{} [{}] {}",
+        entry.time,
+        level_tag(entry.level),
+        entry.message
+    )
+}
 
 pub struct LogWindow {
     app: AppHandle,
@@ -97,6 +128,12 @@ impl LogWindow {
         (base.offset().y, base.max_offset().y)
     }
 
+    /// 测试观测：正文的行级选区（与正文共享同一份状态）。
+    #[cfg(test)]
+    pub(crate) fn selection(&self, cx: &App) -> Option<(usize, usize)> {
+        self.body.read(cx).selection()
+    }
+
     fn save_prefs(&self, cx: &mut Context<Self>) {
         // 先取当前配置，再只改两个开关字段：整体重建会把后来加进配置的
         // 窗口几何字段清零（勾「置顶」「自动换行」不应丢失已保存的位置大小）
@@ -147,6 +184,13 @@ impl LogWindow {
     }
 }
 
+/// 一次左键按下发生在哪：某一行（行号）还是正文下方的空白处。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Press {
+    Line(usize),
+    Blank,
+}
+
 /// 日志正文：不换行（虚拟列表）与换行（普通滚动容器）两种渲染、增量拉取与滚动跟随，
 /// 自己 200ms 轮询日志缓冲、只在有新日志时 `notify`。
 struct LogBody {
@@ -162,6 +206,12 @@ struct LogBody {
     last_offset: Pixels,
     /// 程序主动滚到底后，需要在下一帧布局完成后同步 last_offset
     sync_offset_after_frame: bool,
+    /// 正文焦点：按下时获得焦点，之后的 Ctrl+C / Ctrl+A 才会送到正文
+    focus: FocusHandle,
+    /// 行级选区（起止行号，含两端，起点不大于终点）
+    selection: Option<(usize, usize)>,
+    /// 按下时所在的行（或空白处）；松开时据此定选区
+    press: Option<Press>,
     _poll: Task<()>,
     #[cfg(test)]
     render_count: Rc<Cell<u32>>,
@@ -194,6 +244,9 @@ impl LogBody {
             follow: true,
             last_offset: px(0.),
             sync_offset_after_frame: false,
+            focus: cx.focus_handle(),
+            selection: None,
+            press: None,
             _poll: poll,
             #[cfg(test)]
             render_count: Default::default(),
@@ -230,6 +283,12 @@ impl LogBody {
         self.lines.extend(fresh);
         let excess = self.lines.len().saturating_sub(MAX_LINES);
         self.lines.drain(..excess);
+        // 行被挤出时选区行号同步前移；整段被挤出就清空选区
+        if excess > 0 {
+            self.selection = self.selection.and_then(|(start, end)| {
+                (end >= excess).then(|| (start.saturating_sub(excess), end - excess))
+            });
+        }
         if self.follow {
             self.scroll_to_end();
         }
@@ -276,12 +335,119 @@ impl LogBody {
     }
 
     fn clear(&mut self, cx: &mut Context<Self>) {
+        // 清屏幕时连日志文件一起清（含轮转备份）。失败静默，对齐 C# DoClearLogs 的
+        // `try { File.Delete(filename); } catch { }`；不能经日志系统记这条失败——
+        // 日志缓冲与 subscriber 是进程级单例，整链测试里文件必然指向已删除的
+        // 临时目录，写进去会搅动别的测试的世代号断言。
+        let _ = self.buffer.clear_log_file();
         self.buffer.clear();
         self.lines.clear();
         self.seen = self.buffer.generation();
         self.follow = true;
         self.last_offset = px(0.);
+        // 行全没了，选区随之清空（与被挤出同一条规则）
+        self.selection = None;
+        self.press = None;
         cx.notify();
+    }
+
+    /// 测试观测：当前选区。
+    #[cfg(test)]
+    fn selection(&self) -> Option<(usize, usize)> {
+        self.selection
+    }
+
+    /// 左键在某一行上按下。Shift 按下时立即以现有选区起点（无选区则第 0 行）为锚
+    /// 扩展选区，不再等松开；否则记下按下的行，等松开时定选区。同时让正文获得焦点。
+    fn on_line_mouse_down(
+        &mut self,
+        index: usize,
+        event: &MouseDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        window.focus(&self.focus, cx);
+        if event.modifiers.shift {
+            let anchor = self.selection.map(|(start, _)| start).unwrap_or(0);
+            self.selection = Some((index.min(anchor), index.max(anchor)));
+            self.press = None;
+        } else {
+            self.press = Some(Press::Line(index));
+        }
+        cx.stop_propagation();
+    }
+
+    /// 左键在某一行上松开：选中「按下的行」到「这一行」之间的范围。
+    fn on_line_mouse_up(&mut self, index: usize, _event: &MouseUpEvent, cx: &mut Context<Self>) {
+        if let Some(Press::Line(pressed)) = self.press.take() {
+            self.selection = Some((pressed.min(index), pressed.max(index)));
+        }
+        cx.stop_propagation();
+    }
+
+    /// 左键在正文（空白处）按下：记下「按在空白处」，并让正文获得焦点。
+    fn on_body_mouse_down(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        window.focus(&self.focus, cx);
+        self.press = Some(Press::Blank);
+    }
+
+    /// 左键在正文（空白处）松开：按在行上则选中「按下行到最后一行」；
+    /// 按下与松开都在空白处则取消选区。
+    fn on_body_mouse_up(&mut self, _cx: &mut Context<Self>) {
+        match self.press.take() {
+            Some(Press::Line(pressed)) if !self.lines.is_empty() => {
+                let last = self.lines.len() - 1;
+                self.selection = Some((pressed.min(last), pressed.max(last)));
+            }
+            Some(Press::Blank) => self.selection = None,
+            _ => {}
+        }
+    }
+
+    /// Ctrl+C 复制所选行、Ctrl+A 全选（不按住 Alt；其余按键不处理）。
+    fn handle_key_down(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) {
+        let keystroke = &event.keystroke;
+        if !keystroke.modifiers.control || keystroke.modifiers.alt {
+            return;
+        }
+        match keystroke.key.to_lowercase().as_str() {
+            "c" => self.copy_selection(cx),
+            "a" => self.select_all(),
+            _ => {}
+        }
+    }
+
+    /// 把选区内各行的 `line_text` 用换行符连接写入剪贴板；没有选区时不动剪贴板。
+    fn copy_selection(&mut self, cx: &mut Context<Self>) {
+        if self.selection.is_none() {
+            return;
+        }
+        let text = self.selected_text();
+        cx.write_to_clipboard(ClipboardItem::new_string(text));
+    }
+
+    /// 选区设为全部行。
+    fn select_all(&mut self) {
+        if !self.lines.is_empty() {
+            self.selection = Some((0, self.lines.len() - 1));
+        }
+    }
+
+    /// 选区内各行的显示文字（`line_text`），换行符连接、末尾不带换行；没有选区返回空串。
+    fn selected_text(&self) -> String {
+        let Some((start, end)) = self.selection else {
+            return String::new();
+        };
+        let last = self.lines.len().saturating_sub(1);
+        let (start, end) = (start.min(last), end.min(last));
+        if start > end {
+            return String::new();
+        }
+        self.lines[start..=end]
+            .iter()
+            .map(line_text)
+            .collect::<Vec<_>>()
+            .join("\n")
     }
 }
 
@@ -296,65 +462,128 @@ impl Render for LogBody {
             });
         }
 
+        // 右键菜单动作（复制 / 全选）由外层接住：菜单项派发的动作沿焦点链冒泡上来，
+        // 与键盘 Ctrl+C / Ctrl+A 走同一组方法
+        let mut shell = div()
+            .size_full()
+            .key_context("log-body")
+            .on_action(cx.listener(|this, _: &CopyLogSelection, _, cx| {
+                this.copy_selection(cx);
+            }))
+            .on_action(cx.listener(|this, _: &SelectAllLogLines, _, _| {
+                this.select_all();
+            }));
+
         // 不换行：每行定高，用虚拟列表只构建可视区域
-        if !self.wrap {
+        let body = if !self.wrap {
             let sizes = Rc::new(vec![size(px(1.), LINE_HEIGHT); self.lines.len()]);
+            let on_mouse_down = cx.listener(|this, _, window, cx| {
+                this.on_body_mouse_down(window, cx);
+            });
+            let on_mouse_up = cx.listener(|this, _, _, cx| {
+                this.on_body_mouse_up(cx);
+            });
+            let on_key_down = cx.listener(|this, event: &KeyDownEvent, _, cx| {
+                this.handle_key_down(event, cx);
+            });
             div()
                 .id("log-body")
                 .test_support()
                 .relative()
                 .size_full()
                 .min_h_0()
+                .track_focus(&self.focus)
+                .on_mouse_down(MouseButton::Left, on_mouse_down)
+                .on_mouse_up(MouseButton::Left, on_mouse_up)
+                .on_key_down(on_key_down)
                 .child(
                     v_virtual_list(
                         cx.entity(),
                         "log-lines",
                         sizes,
-                        |this, range, _, _| {
+                        |this, range, _, cx| {
                             let start = range.start;
+                            let selected = this.selection.is_some();
                             this.lines[range]
                                 .iter()
                                 .enumerate()
-                                .map(|(offset, entry)| render_line(start + offset, entry))
+                                .map(|(offset, entry)| {
+                                    let index = start + offset;
+                                    let on_down =
+                                        cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+                                            this.on_line_mouse_down(index, event, window, cx);
+                                        });
+                                    let on_up = cx.listener(move |this, event: &MouseUpEvent, _, cx| {
+                                        this.on_line_mouse_up(index, event, cx);
+                                    });
+                                    render_line(index, entry, selected)
+                                        .h(LINE_HEIGHT)
+                                        .pl_2()
+                                        .whitespace_nowrap()
+                                        .on_mouse_down(MouseButton::Left, on_down)
+                                        .on_mouse_up(MouseButton::Left, on_up)
+                                })
                                 .collect()
                         },
                     )
                     .track_scroll(&self.scroll),
                 )
                 .vertical_scrollbar(&self.scroll)
-                .into_any_element()
         } else {
             // 换行：行高不定，退回普通滚动容器，并与不换行模式共用同一个滚动句柄和滚动条挂法
+            let on_mouse_down = cx.listener(|this, _, window, cx| {
+                this.on_body_mouse_down(window, cx);
+            });
+            let on_mouse_up = cx.listener(|this, _, _, cx| {
+                this.on_body_mouse_up(cx);
+            });
+            let on_key_down = cx.listener(|this, event: &KeyDownEvent, _, cx| {
+                this.handle_key_down(event, cx);
+            });
+            let selected = self.selection.is_some();
             div()
                 .id("log-wrapped")
                 .test_support()
                 .relative()
                 .size_full()
                 .min_h_0()
+                .track_focus(&self.focus)
+                .on_mouse_down(MouseButton::Left, on_mouse_down)
+                .on_mouse_up(MouseButton::Left, on_mouse_up)
+                .on_key_down(on_key_down)
                 .child(
                     div()
                         .id("log-wrapped-scroll")
                         .size_full()
                         .overflow_y_scroll()
                         .track_scroll(self.scroll.as_ref())
-                        .child(
-                            v_flex().w_full().children(self.lines.iter().enumerate().map(
-                                |(index, entry)| {
-                                    div()
-                                        .id(("log-line", index))
-                                        .px_2()
-                                        .py(px(2.))
-                                        .font_family(FONT)
-                                        .text_size(px(12.))
-                                        .text_color(level_color(entry.level))
-                                        .child(format!("{} {}", entry.time, entry.message))
-                                },
-                            )),
-                        ),
+                        .child(v_flex().w_full().children(
+                            self.lines.iter().enumerate().map(|(index, entry)| {
+                                let on_down = cx.listener(
+                                    move |this, event: &MouseDownEvent, window, cx| {
+                                        this.on_line_mouse_down(index, event, window, cx);
+                                    },
+                                );
+                                let on_up = cx.listener(move |this, event: &MouseUpEvent, _, cx| {
+                                    this.on_line_mouse_up(index, event, cx);
+                                });
+                                render_line(index, entry, selected)
+                                    .px_2()
+                                    .py(px(2.))
+                                    .on_mouse_down(MouseButton::Left, on_down)
+                                    .on_mouse_up(MouseButton::Left, on_up)
+                            }),
+                        )),
                 )
                 .vertical_scrollbar(&self.scroll)
-                .into_any_element()
-        }
+        };
+        shell = shell.child(
+            body.context_menu(|menu, _, _| {
+                menu.menu(t!("log.copy").to_string(), Box::new(CopyLogSelection))
+                    .menu(t!("log.select_all").to_string(), Box::new(SelectAllLogLines))
+            }),
+        );
+        shell
     }
 }
 
@@ -369,16 +598,19 @@ fn level_color(level: Level) -> Hsla {
     .into()
 }
 
-fn render_line(index: usize, entry: &LogEntry) -> impl IntoElement {
-    div()
+/// 一行的公共样式：id、字体、字号、级别配色、选中高亮与显示文字；
+/// 行布局（定高 + 不换行 / 换行的内边距）由两种渲染分支各自补上。
+fn render_line(index: usize, entry: &LogEntry, selected: bool) -> Observed<Stateful<Div>> {
+    let mut line = div()
         .id(("log-line", index))
-        .h(LINE_HEIGHT)
-        .pl_2()
+        .test_support()
         .font_family(FONT)
         .text_size(px(12.))
-        .text_color(level_color(entry.level))
-        .whitespace_nowrap()
-        .child(format!("{} {}", entry.time, entry.message))
+        .text_color(level_color(entry.level));
+    if selected {
+        line = line.bg(hsla(210., 0.9, 0.5, 0.35));
+    }
+    line.child(line_text(entry))
 }
 
 impl Render for LogWindow {
@@ -480,6 +712,39 @@ impl LogWindow {
                     .text_color(theme.muted_foreground)
                     .child(t!("log.line_count", count = line_count)),
             )
+    }
+}
+
+/// `line_text` / `level_tag` 的纯函数测试：不建窗口。
+/// 单独一个模块、不引 gpui_kit 的 prelude——它的 GPUI 版 `#[test]` 宏与内置
+/// `#[test]` 相互展开（见下面 tests 模块顶部的说明）。
+#[cfg(test)]
+mod text_tests {
+    use super::{line_text, level_tag};
+    use ss_core::logging::LogEntry;
+    use tracing::Level;
+
+    fn entry(date: &str, time: &str, level: Level, message: &str) -> LogEntry {
+        LogEntry {
+            date: date.to_string(),
+            time: time.to_string(),
+            level,
+            target: String::new(),
+            message: message.to_string(),
+        }
+    }
+
+    #[test]
+    fn line_text_shows_date_level_tag_and_message() {
+        let text = line_text(&entry("2026-12-04", "23:30:27.886", Level::INFO, "listening"));
+        assert_eq!(text, "12-04 23:30:27.886 [INFO] listening");
+        assert_eq!(level_tag(Level::ERROR), "ERRO");
+    }
+
+    #[test]
+    fn line_text_omits_date_when_missing() {
+        let text = line_text(&entry("", "08:01:02.003", Level::WARN, "cannot open log file"));
+        assert_eq!(text, "08:01:02.003 [WARN] cannot open log file");
     }
 }
 

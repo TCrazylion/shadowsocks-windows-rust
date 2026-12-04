@@ -84,6 +84,8 @@ log.open_location: Open in Explorer
 log.line_count: "%{count} lines"
 log.inbound: Inbound
 log.outbound: Outbound
+log.copy: Copy
+log.select_all: Select All
 
 # ---- 对话框 ----
 dialog.app_name: Shadowsocks

@@ -25,8 +25,8 @@ use crate::bridge::{AppModel, WindowKind};
 use crate::hotkey::{ApplyReport, HotkeyApplyFn, SlotApplyResult};
 use crate::windows::{
     config_window::ConfigWindow, forward_proxy_window::ForwardProxyWindow,
-    hotkey_window::HotkeyWindow, log_window::LogWindow, online_config_window::OnlineConfigWindow,
-    share_window::ShareWindow,
+    hotkey_window::HotkeyWindow, log_window::{line_text, LogWindow},
+    online_config_window::OnlineConfigWindow, share_window::ShareWindow,
 };
 
 /// 让本文件里的 UI 测试串行执行。
@@ -799,6 +799,284 @@ fn log_window_non_wrap_mode_shows_scrollbar(cx: &mut TestAppContext) {
     assert!(
         offset_after > offset_before + gpui_kit::px(100.),
         "clicking near top of non-wrap scrollbar track should jump up, before = {offset_before:?}, after = {offset_after:?}"
+    );
+}
+
+/// 行级选中与复制的共用准备：开日志窗口、清启动残留、种入 3 行种子日志，
+/// 返回（窗口句柄、实体）。断言行号一律按种子消息在缓冲里的实际位置找，不依赖启动期残余。
+fn open_log_window_with_seed_lines(
+    cx: &mut TestAppContext,
+    app: &AppHandle,
+) -> (AnyWindowHandle, Entity<LogWindow>) {
+    let (handle, view) = cx.update(|cx| {
+        let app = app.clone();
+        gpui_kit::open_window(
+            crate::bridge::log_window_options(&LogViewerConfig::default(), &[]),
+            cx,
+            |window, cx| cx.new(|cx| LogWindow::new(app.clone(), window, cx)),
+        )
+        .expect("open log window")
+    });
+    // 清掉启动残留，并空跑一拍轮询让迟到的残留消化掉
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.click("clear-logs", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.executor().advance_clock(Duration::from_millis(250));
+    cx.run_until_parked();
+
+    for marker in ["SEED_LINE_A", "SEED_LINE_B", "SEED_LINE_C"] {
+        tracing::info!("{marker}");
+    }
+    cx.executor().advance_clock(Duration::from_millis(250));
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| window.render_frame(cx))
+        .unwrap();
+    (handle, view)
+}
+
+/// 种子行在缓冲里的行号（找不到即 panic）。
+fn seed_line_index(cx: &mut TestAppContext, app: &AppHandle, marker: &str) -> usize {
+    cx.update(|_cx| {
+        let (lines, _) = app.log_buffer.lines_since(0);
+        lines
+            .iter()
+            .position(|line| line.message.contains(marker))
+            .unwrap_or_else(|| panic!("{marker} not in log buffer"))
+    })
+}
+
+/// 点击一行 → 选区就是这一行。
+#[gpui_kit::test]
+fn log_body_click_selects_a_single_line(cx: &mut TestAppContext) {
+    let _serial = serial();
+    let dir = tempfile::tempdir().unwrap();
+    let (_runtime, app) = start_controller(dir.path());
+    cx.update(gpui_kit::init);
+    let (handle, view) = open_log_window_with_seed_lines(cx, &app);
+
+    let index = seed_line_index(cx, &app, "SEED_LINE_B");
+    cx.update_window(handle, |_, window, cx| {
+        window.click(("log-line", index), cx);
+    })
+    .unwrap();
+    assert_eq!(
+        cx.update(|cx| view.read(cx).selection(cx)),
+        Some((index, index)),
+        "clicking a line must select exactly that line"
+    );
+}
+
+/// Shift + 点击另一行 → 选区扩展到两行之间。
+#[gpui_kit::test]
+fn log_body_shift_click_extends_selection(cx: &mut TestAppContext) {
+    let _serial = serial();
+    let dir = tempfile::tempdir().unwrap();
+    let (_runtime, app) = start_controller(dir.path());
+    cx.update(gpui_kit::init);
+    let (handle, view) = open_log_window_with_seed_lines(cx, &app);
+
+    let first = seed_line_index(cx, &app, "SEED_LINE_A");
+    let last = seed_line_index(cx, &app, "SEED_LINE_C");
+    cx.update_window(handle, |_, window, cx| {
+        window.click(("log-line", first), cx);
+    })
+    .unwrap();
+    cx.update_window(handle, |_, window, cx| {
+        window.click_with_options(
+            ("log-line", last),
+            gpui_kit::test::ClickOptions::new()
+                .with_modifiers(gpui_kit::Modifiers {
+                    shift: true,
+                    ..Default::default()
+                }),
+            cx,
+        );
+    })
+    .unwrap();
+    assert_eq!(
+        cx.update(|cx| view.read(cx).selection(cx)),
+        Some((first, last)),
+        "shift-click must extend the selection from the anchor to the clicked line"
+    );
+}
+
+/// 从一行拖到另一行 → 选区是这两行之间的范围。
+#[gpui_kit::test]
+fn log_body_drag_selects_a_range(cx: &mut TestAppContext) {
+    let _serial = serial();
+    let dir = tempfile::tempdir().unwrap();
+    let (_runtime, app) = start_controller(dir.path());
+    cx.update(gpui_kit::init);
+    let (handle, view) = open_log_window_with_seed_lines(cx, &app);
+
+    let first = seed_line_index(cx, &app, "SEED_LINE_A");
+    let last = seed_line_index(cx, &app, "SEED_LINE_C");
+    cx.update_window(handle, |_, window, cx| {
+        let from = window.find(("log-line", first)).bounds().center();
+        let to = window.find(("log-line", last)).bounds().center();
+        window.drag(from, to, cx);
+    })
+    .unwrap();
+    assert_eq!(
+        cx.update(|cx| view.read(cx).selection(cx)),
+        Some((first, last)),
+        "dragging from one line to another must select the range between them"
+    );
+}
+
+/// 点选一行后按 Ctrl+C → 剪贴板里的文字等于该行的显示文字。
+#[gpui_kit::test]
+fn log_body_ctrl_c_copies_the_selected_line(cx: &mut TestAppContext) {
+    let _serial = serial();
+    let dir = tempfile::tempdir().unwrap();
+    let (_runtime, app) = start_controller(dir.path());
+    cx.update(gpui_kit::init);
+    let (handle, _view) = open_log_window_with_seed_lines(cx, &app);
+
+    let index = seed_line_index(cx, &app, "SEED_LINE_B");
+    let expected = cx.update(|_cx| {
+        let (lines, _) = app.log_buffer.lines_since(0);
+        line_text(&lines[index])
+    });
+    cx.update_window(handle, |_, window, cx| {
+        window.click(("log-line", index), cx);
+    })
+    .unwrap();
+    cx.update_window(handle, |_, window, cx| {
+        window.press("ctrl-c", cx);
+    })
+    .unwrap();
+    let clipboard = cx
+        .update(|cx| cx.read_from_clipboard())
+        .expect("clipboard must hold the copied line")
+        .text()
+        .expect("clipboard item text");
+    assert_eq!(
+        clipboard, expected,
+        "Ctrl+C must copy the selected line's display text"
+    );
+}
+
+/// 按 Ctrl+A → 选区是全部行；再复制，剪贴板文字的行数等于总行数。
+#[gpui_kit::test]
+fn log_body_ctrl_a_selects_all_lines(cx: &mut TestAppContext) {
+    let _serial = serial();
+    let dir = tempfile::tempdir().unwrap();
+    let (_runtime, app) = start_controller(dir.path());
+    cx.update(gpui_kit::init);
+    let (handle, view) = open_log_window_with_seed_lines(cx, &app);
+
+    let total = cx.update(|_cx| app.log_buffer.lines_since(0).0.len());
+    cx.update_window(handle, |_, window, cx| {
+        window.click(("log-line", 0usize), cx);
+    })
+    .unwrap();
+    cx.update_window(handle, |_, window, cx| {
+        window.press("ctrl-a", cx);
+    })
+    .unwrap();
+    assert_eq!(
+        cx.update(|cx| view.read(cx).selection(cx)),
+        Some((0, total - 1)),
+        "Ctrl+A must select all lines"
+    );
+    cx.update_window(handle, |_, window, cx| {
+        window.press("ctrl-c", cx);
+    })
+    .unwrap();
+    let clipboard = cx
+        .update(|cx| cx.read_from_clipboard())
+        .expect("clipboard must hold the copied lines")
+        .text()
+        .expect("clipboard item text");
+    assert_eq!(
+        clipboard.lines().count(),
+        total,
+        "copying the full selection must yield one line per log line"
+    );
+}
+
+/// 点选一行后右键正文、用方向键加回车选第一项（复制）→ 剪贴板等于该行文字。
+#[gpui_kit::test]
+fn log_body_context_menu_copies_the_selected_line(cx: &mut TestAppContext) {
+    let _serial = serial();
+    let dir = tempfile::tempdir().unwrap();
+    let (_runtime, app) = start_controller(dir.path());
+    cx.update(gpui_kit::init);
+    let (handle, _view) = open_log_window_with_seed_lines(cx, &app);
+
+    let index = seed_line_index(cx, &app, "SEED_LINE_B");
+    let expected = cx.update(|_cx| {
+        let (lines, _) = app.log_buffer.lines_since(0);
+        line_text(&lines[index])
+    });
+    cx.update_window(handle, |_, window, cx| {
+        window.click(("log-line", index), cx);
+    })
+    .unwrap();
+    cx.update_window(handle, |_, window, cx| {
+        window.right_click("log-body", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        window.press("down", cx);
+        window.press("enter", cx);
+    })
+    .unwrap();
+    let clipboard = cx
+        .update(|cx| cx.read_from_clipboard())
+        .expect("context menu copy must fill the clipboard")
+        .text()
+        .expect("clipboard item text");
+    assert_eq!(
+        clipboard, expected,
+        "context menu copy must copy the selected line's display text"
+    );
+}
+
+/// 没有选区时按 Ctrl+C → 剪贴板不被改写。
+#[gpui_kit::test]
+fn log_body_ctrl_c_without_selection_keeps_clipboard(cx: &mut TestAppContext) {
+    let _serial = serial();
+    let dir = tempfile::tempdir().unwrap();
+    let (_runtime, app) = start_controller(dir.path());
+    cx.update(gpui_kit::init);
+    let (handle, view) = open_log_window_with_seed_lines(cx, &app);
+
+    cx.update(|cx| {
+        cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string("clipboard-seed".to_string()));
+    });
+    // 点击正文下方的空白处：获得焦点但不产生选区
+    cx.update_window(handle, |_, window, cx| {
+        let height = window.find("log-body").bounds().size.height;
+        window.click_at(
+            "log-body",
+            gpui_kit::point(gpui_kit::px(10.), height - gpui_kit::px(10.)),
+            cx,
+        );
+    })
+    .unwrap();
+    assert_eq!(
+        cx.update(|cx| view.read(cx).selection(cx)),
+        None,
+        "pressing and releasing on the blank area must clear the selection"
+    );
+    cx.update_window(handle, |_, window, cx| {
+        window.press("ctrl-c", cx);
+    })
+    .unwrap();
+    let clipboard = cx
+        .update(|cx| cx.read_from_clipboard())
+        .expect("clipboard must keep its previous value")
+        .text()
+        .expect("clipboard item text");
+    assert_eq!(
+        clipboard, "clipboard-seed",
+        "Ctrl+C without a selection must not touch the clipboard"
     );
 }
 

@@ -23,6 +23,8 @@ use tracing_subscriber::{Layer, Registry};
 /// 日志窗口单行。
 #[derive(Debug, Clone)]
 pub struct LogEntry {
+    /// 本地日期（`YYYY-MM-DD`，取自 [`local_now`]；非 Windows 平台为空串）
+    pub date: String,
     pub time: String,
     pub level: Level,
     pub target: String,
@@ -30,10 +32,14 @@ pub struct LogEntry {
 }
 
 /// 内存环形缓冲（有界），带世代计数供 UI 增量拉取。
+/// 清空日志文件的能力挂在这里：`init` 时把文件 writer 登记上来，
+/// 日志窗口经 [`LogBuffer::clear_log_file`] 截断文件、删备份。
 pub struct LogBuffer {
     inner: Mutex<VecDeque<LogEntry>>,
     generation: AtomicU64,
     max: usize,
+    /// `init` 时登记的日志文件 writer；手工构造的缓冲（含测试）默认未登记
+    log_writer: std::sync::OnceLock<Arc<LogWriter>>,
 }
 
 impl LogBuffer {
@@ -42,6 +48,7 @@ impl LogBuffer {
             inner: Mutex::new(VecDeque::with_capacity(1024)),
             generation: AtomicU64::new(0),
             max,
+            log_writer: std::sync::OnceLock::new(),
         }
     }
 
@@ -62,6 +69,17 @@ impl LogBuffer {
     /// 清空缓冲（日志窗口的"清空日志"）。世代号不回退，增量拉取方不会重收旧行。
     pub fn clear(&self) {
         self.inner.lock().expect("log buffer lock").clear();
+    }
+
+    /// 清空已登记的日志文件（日志窗口的"清空日志"连文件一起清）：
+    /// 当前文件截断为 0 字节并删除轮转备份。缓冲未登记 writer（尚未 `init`
+    /// 或手工构造）时返回 `Err`。
+    pub fn clear_log_file(&self) -> std::io::Result<()> {
+        let writer = self
+            .log_writer
+            .get()
+            .ok_or_else(|| std::io::Error::other("log file writer not registered"))?;
+        writer.clear()
     }
 
     /// 自 `since_generation` 以来新增的行（全量回放时传 0）。返回 (行, 新世代号)。
@@ -129,9 +147,6 @@ fn backup_path(path: &Path) -> PathBuf {
     os.push(".1");
     PathBuf::from(os)
 }
-
-/// `init` 时登记的进程级句柄，供 [`clear_log_file`] 截断当前文件、删除备份。
-static LOG_WRITER: std::sync::OnceLock<Arc<LogWriter>> = std::sync::OnceLock::new();
 
 /// 追加写入文件的 writer（超过上限时自动轮转，只保留一份 `.1` 备份）。
 struct LogWriter {
@@ -345,6 +360,7 @@ where
         let line = format!("{date} {time}|{level}|{target}|{message}");
 
         self.buffer.push(LogEntry {
+            date,
             time,
             level,
             target,
@@ -370,11 +386,12 @@ pub fn init(dir: &Path, verbose: bool) -> Arc<LogBuffer> {
             log_dir.join("shadowsocks.log"),
             MAX_LOG_FILE_BYTES,
         ));
-        // 登记 clear_log_file 用的进程级句柄；重复 init 时注册失败无害（首个生效）
-        let _ = LOG_WRITER.set(writer.clone());
+        // 把清空文件的能力登记到这份缓冲上（LogBuffer::clear_log_file 用）
+        let _ = buffer.log_writer.set(writer.clone());
         if !writer.is_open() {
             // 目录不可用时仅保留内存缓冲；这条提示本身也只能进缓冲
             buffer.push(LogEntry {
+                date: String::new(),
                 time: String::new(),
                 level: Level::WARN,
                 target: "ss_core::logging".to_string(),
@@ -396,6 +413,7 @@ pub fn init(dir: &Path, verbose: bool) -> Arc<LogBuffer> {
         if Registry::default().with(filter).with(layer).try_init().is_err() {
             // 进程里已装有别的全局 subscriber：保留它，日志只进应用内缓冲
             buffer.push(LogEntry {
+                date: String::new(),
                 time: String::new(),
                 level: Level::WARN,
                 target: "ss_core::logging".to_string(),
@@ -407,19 +425,9 @@ pub fn init(dir: &Path, verbose: bool) -> Arc<LogBuffer> {
         // 桥接使用 `log` 门面的依赖（引擎 crate）
         let _ = tracing_log::LogTracer::init();
 
-        buffer
-    })
+    buffer
+})
     .clone()
-}
-
-/// 清空日志文件：当前 `shadowsocks.log` 截断为 0 字节，删除轮转备份
-/// `shadowsocks.log.1`（不存在视为成功）。日志路径不变，之后的日志继续
-/// 写进同一个文件、从文件头开始。日志系统尚未 `init` 时返回 `Err`。
-pub fn clear_log_file() -> std::io::Result<()> {
-    let writer = LOG_WRITER
-        .get()
-        .ok_or_else(|| std::io::Error::other("logging not initialized"))?;
-    writer.clear()
 }
 
 #[cfg(test)]
@@ -431,6 +439,7 @@ mod tests {
         let buf = LogBuffer::new(4);
         for i in 0..6 {
             buf.push(LogEntry {
+                date: String::new(),
                 time: String::new(),
                 level: Level::INFO,
                 target: "t".into(),
@@ -450,12 +459,14 @@ mod tests {
 
         // 再来 2 行，增量返回这 2 行
         buf.push(LogEntry {
+            date: String::new(),
             time: String::new(),
             level: Level::INFO,
             target: "t".into(),
             message: "m6".into(),
         });
         buf.push(LogEntry {
+            date: String::new(),
             time: String::new(),
             level: Level::INFO,
             target: "t".into(),
@@ -472,6 +483,30 @@ mod tests {
         assert!(time.contains('.'), "{time}");
         #[cfg(windows)]
         assert_eq!(date.len(), 10, "{date}");
+    }
+
+    /// 写入一条日志，缓冲条目的 `date` 是 `YYYY-MM-DD` 形式（非 Windows 平台允许为空串）。
+    #[test]
+    fn logged_entry_carries_iso_date() {
+        let (entries, _) = capture_with_filter(false, || {
+            tracing::info!(target: "ss_core::logging::test", "date-probe");
+        });
+        let date = &entries[0].date;
+        #[cfg(windows)]
+        {
+            assert_eq!(date.len(), 10, "{date}");
+            let digits: Vec<char> = date
+                .chars()
+                .enumerate()
+                .filter(|(i, _)| *i != 4 && *i != 7)
+                .map(|(_, c)| c)
+                .collect();
+            assert!(digits.iter().all(|c| c.is_ascii_digit()), "{date}");
+            assert_eq!(&date[4..5], "-", "{date}");
+            assert_eq!(&date[7..8], "-", "{date}");
+        }
+        #[cfg(not(windows))]
+        let _ = date;
     }
 
     /// 未初始化时切换级别不应 panic（由调用方记录提示）。
@@ -504,6 +539,29 @@ mod tests {
         writer.write_line("fresh-line");
         let content = std::fs::read_to_string(&log_path).expect("read after clear");
         assert_eq!(content, "fresh-line\n");
+    }
+
+    /// `LogBuffer::clear_log_file` 接线上可测的一段：writer 登记到 buffer 后，
+    /// 清空把当前文件截断为 0 字节并删除备份（未登记的缓冲返回 Err）。
+    #[test]
+    fn buffer_clear_log_file_truncates_registered_writer() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let log_path = dir.path().join("shadowsocks.log");
+        let backup = dir.path().join("shadowsocks.log.1");
+        let buffer = LogBuffer::new(16);
+        // 未登记时返回 Err
+        assert!(buffer.clear_log_file().is_err());
+
+        let writer = Arc::new(LogWriter::open(log_path.clone(), MAX_LOG_FILE_BYTES));
+        let _ = buffer.log_writer.set(writer.clone());
+        writer.write_line("line-01");
+        writer.write_line("line-02");
+        std::fs::write(&backup, b"stale rotation backup").expect("seed backup");
+
+        buffer.clear_log_file().expect("clear");
+
+        assert_eq!(std::fs::metadata(&log_path).expect("meta").len(), 0);
+        assert!(!backup.exists(), "backup should be removed");
     }
 
     #[test]

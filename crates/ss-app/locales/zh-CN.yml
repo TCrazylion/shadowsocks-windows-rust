@@ -84,6 +84,8 @@ log.open_location: 在资源管理器中打开
 log.line_count: "%{count} 行"
 log.inbound: 入站
 log.outbound: 出站
+log.copy: 复制
+log.select_all: 全选
 
 # ---- 对话框 ----
 dialog.app_name: Shadowsocks
